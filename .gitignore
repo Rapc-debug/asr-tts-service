@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Models (下载到本地)
+models/
+
+# Audio files
+audio/
+
+# Temp
+tmp/
+*.tmp
+
+# Docker
+.docker/
+
+# Env
+.env

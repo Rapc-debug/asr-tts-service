@@ -1,0 +1,20 @@
+services:
+  asr-service:
+    build: .
+    container_name: asr-service
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models
+      - ./audio:/app/audio
+    environment:
+      - MODEL_CACHE_DIR=/app/models
+      - CUDA_VISIBLE_DEVICES=0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
