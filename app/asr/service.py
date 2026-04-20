@@ -82,17 +82,23 @@ class ASRService:
             if isinstance(res[0], dict):
                 sentence_info = res[0].get("sentence_info") or []
 
-        # 合并文本
+        # 合并文本，并清理不需要的字段
+        cleaned_sentences = []
         for s in sentence_info:
             txt = s.get("text", "")
             if txt:
                 text_parts.append(txt)
+            cleaned_sentences.append({
+                "text": txt,
+                "start": s.get("start", 0),
+                "end": s.get("end", 0),
+            })
 
         full_text = "".join(text_parts)
 
         return {
             "text": full_text,
-            "sentences": sentence_info,
+            "sentences": cleaned_sentences,
         }
 
 

@@ -1,9 +1,8 @@
 services:
   asr-service:
     build: .
-    container_name: asr-service
-    ports:
-      - "8000:8000"
+    container_name: asr
+    network_mode: host
     volumes:
       - ./models:/app/models
       - ./audio:/app/audio
