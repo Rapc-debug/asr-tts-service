@@ -14,7 +14,7 @@ try:
     COSYVOICE_AVAILABLE = True
 except ImportError:
     COSYVOICE_AVAILABLE = False
-    print("[TTS] Warning: CosyVoice not installed")
+    print("[TTS] 警告: CosyVoice 未安装")
 
 TTS_MODEL_PATH = os.getenv(
     "TTS_MODEL_PATH",
@@ -40,19 +40,19 @@ class TTSService:
     def _load_model(self):
         """加载 CosyVoice2 模型"""
         if not COSYVOICE_AVAILABLE:
-            print("[TTS] CosyVoice not available, please install first")
+            print("[TTS] CosyVoice 不可用，请先安装")
             return
 
-        print(f"[TTS] Loading CosyVoice2 model on {self.device}...", flush=True)
+        print(f"[TTS] 正在加载 CosyVoice2 模型到 {self.device}...", flush=True)
 
         if os.path.exists(TTSFRD_PATH):
             self.model = CosyVoice2(TTS_MODEL_PATH, device=self.device, ttsfrd_config=TTSFRD_PATH)
-            print(f"[TTS] Loaded with ttsfrd: {TTSFRD_PATH}", flush=True)
+            print(f"[TTS] 已加载 ttsfrd: {TTSFRD_PATH}", flush=True)
         else:
             self.model = CosyVoice2(TTS_MODEL_PATH, device=self.device)
-            print("[TTS] ttsfrd not found, using default text normalization", flush=True)
+            print("[TTS] 未找到 ttsfrd，使用默认文本规范化", flush=True)
 
-        print("[TTS] CosyVoice2 model loaded successfully.", flush=True)
+        print("[TTS] CosyVoice2 模型加载完成.", flush=True)
 
     def synthesize(self, text: str, speaker: str = DEFAULT_SPEAKER,
                    speed: float = 1.0) -> Dict[str, Any]:

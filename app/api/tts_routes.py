@@ -39,16 +39,16 @@ async def synthesize_speech(request: TTSRequest):
     if not COSYVOICE_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="CosyVoice not installed. Please install it first."
+            detail="CosyVoice 未安装，请先安装"
         )
 
     if not request.text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
+        raise HTTPException(status_code=400, detail="文本不能为空")
 
     if request.speed < 0.5 or request.speed > 2.0:
         raise HTTPException(
             status_code=400,
-            detail="Speed must be between 0.5 and 2.0"
+            detail="语速必须在 0.5 到 2.0 之间"
         )
 
     try:
@@ -61,7 +61,7 @@ async def synthesize_speech(request: TTSRequest):
 
         return TTSResponse(
             success=True,
-            message="Synthesis completed",
+            message="语音合成完成",
             text=result["text"],
             speaker=result["speaker"],
             speed=result["speed"]
@@ -70,7 +70,7 @@ async def synthesize_speech(request: TTSRequest):
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Synthesis failed: {str(e)}"
+            detail=f"语音合成失败: {str(e)}"
         )
 
 
@@ -87,11 +87,11 @@ async def synthesize_audio(request: TTSRequest):
     if not COSYVOICE_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="CosyVoice not installed"
+            detail="CosyVoice 未安装"
         )
 
     if not request.text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
+        raise HTTPException(status_code=400, detail="文本不能为空")
 
     try:
         service = get_tts_service()
@@ -115,7 +115,7 @@ async def synthesize_audio(request: TTSRequest):
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Synthesis failed: {str(e)}"
+            detail=f"语音合成失败: {str(e)}"
         )
 
 

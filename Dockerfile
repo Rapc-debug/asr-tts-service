@@ -1,3 +1,6 @@
+# uvicorn app.main:app --host 0.0.0.0 --port 8081 
+# 启动指令
+
 FROM nvidia/cuda:11.8.0-cudnn8-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -25,7 +28,7 @@ RUN mkdir -p /app/models /app/audio
 COPY requirements.txt /app/
 COPY app/ /app/app/
 
-EXPOSE 8000
+EXPOSE 8081
 
 # 保持容器运行
 CMD ["tail", "-f", "/dev/null"]

@@ -60,14 +60,14 @@ async def recognize_audio(file: UploadFile = File(...)):
     支持格式: wav, mp3, pcm, m4a, flac 等
     """
     # 检查文件类型
-    allowed_extensions = {".wav", ".mp3", ".pcm", ".m4a", ".flac", ".ogg", ".aac"}
+    allowed_extensions = {".wav", ".mp3", ".pcm", ".m4a", ".flac", ".ogg", ".aac", ".webm"}
     filename = file.filename or "audio"
     ext = os.path.splitext(filename)[1].lower()
 
     if ext not in allowed_extensions:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type: {ext}. Supported: {', '.join(allowed_extensions)}"
+            detail=f"不支持的文件类型: {ext}。支持的类型: {', '.join(allowed_extensions)}"
         )
 
     # 保存上传的文件到临时目录
@@ -85,13 +85,13 @@ async def recognize_audio(file: UploadFile = File(...)):
 
         return ASRResponse(
             success=True,
-            message="Recognition completed",
+            message="语音识别完成",
             text=result["text"],
             sentences=result["sentences"],
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Recognition failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"语音识别失败: {str(e)}")
 
     finally:
         # 清理临时文件
@@ -107,7 +107,7 @@ async def recognize_by_path(audio_path: str):
         audio_path: 服务器上的音频文件绝对路径
     """
     if not os.path.exists(audio_path):
-        raise HTTPException(status_code=404, detail=f"File not found: {audio_path}")
+        raise HTTPException(status_code=404, detail=f"文件不存在: {audio_path}")
 
     try:
         service = get_asr_service()
@@ -115,10 +115,10 @@ async def recognize_by_path(audio_path: str):
 
         return ASRResponse(
             success=True,
-            message="Recognition completed",
+            message="语音识别完成",
             text=result["text"],
             sentences=result["sentences"],
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Recognition failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"语音识别失败: {str(e)}")

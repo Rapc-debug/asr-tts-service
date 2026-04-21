@@ -40,7 +40,7 @@ class ASRService:
 
     def _load_model(self):
         """加载 FunASR 模型"""
-        print(f"[ASR] Loading model on {self.device}...", flush=True)
+        print(f"[ASR] 正在加载模型到 {self.device}...", flush=True)
         self.model = AutoModel(
             model=ASR_MODEL_PATH,
             vad_model=VAD_MODEL_PATH,
@@ -49,7 +49,7 @@ class ASRService:
             device=self.device,
             disable_update=True,
         )
-        print("[ASR] Model loaded successfully.", flush=True)
+        print("[ASR] 模型加载完成.", flush=True)
 
     def recognize(self, audio_path: str) -> Dict[str, Any]:
         """

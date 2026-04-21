@@ -1,0 +1,100 @@
+# ASR-TTS 服务问题记录
+
+## 当前问题
+
+### 1. CosyVoice2 TTS 模块未安装成功
+
+**问题描述**：
+- `pip install cosyvoice` 安装的是简化版（0.0.8），不包含 `cosyvoice.cli.cosyvoice_cli` 模块
+- 官方要求必须使用 `git clone` 完整安装才能使用 CLI 接口
+
+**症状**：
+```
+ModuleNotFoundError: No module named 'cosyvoice.cli'
+```
+
+**解决方案**：
+```bash
+git clone https://github.com/FunAudioLLM/CosyVoice.git
+cd CosyVoice
+pip install -e .
+```
+
+---
+
+### 2. PyTorch 版本冲突
+
+**问题描述**：
+- ASR (FunASR) 需要 torch==2.0.0 或 2.2.0 (cu118)
+- CosyVoice2 官方 requirements 要求 torch==2.3.1 (cu121)
+- 安装 cosyvoice 依赖会升级 torch 版本
+
+**当前状态**：
+- ASR 功能正常（torch 2.2.0+cu118）
+- TTS 功能待安装
+
+**风险**：
+- 如果升级 torch 到 2.3.1，可能影响 ASR 功能
+
+---
+
+### 3. DeepSpeed 安装失败
+
+**问题描述**：
+- deepspeed 需要 nvcc 编译器
+- CUDA runtime 镜像不包含 nvcc
+
+**错误信息**：
+```
+FileNotFoundError: [Errno 2] No such file or directory: '/usr/local/cuda/bin/nvcc'
+```
+
+**影响**：
+- deepspeed 是训练用的，不影响推理
+- 已注释掉，不影响 TTS 推理
+
+---
+
+### 4. onnxruntime-gpu 下载速度慢
+
+**问题描述**：
+- onnxruntime-gpu 从微软源下载，速度很慢（~180KB/s）
+- 需要下载 200MB+
+
+**解决方案**：
+- 可以跳过或等待下载完成
+- 不影响基本 TTS 功能
+
+---
+
+## 待办事项
+
+- [ ] 成功安装 CosyVoice2 CLI 模块
+- [ ] 测试 CosyVoice2 TTS 推理
+- [ ] 验证 ASR + TTS 共存
+- [ ] 解决 torch 版本冲突问题
+- [ ] 镜像大小优化（当前 ~14GB）
+
+---
+
+## 依赖版本现状
+
+### ASR 依赖（正常工作）
+- torch==2.2.0+cu118 ✓
+- funasr>=1.0 ✓
+- numpy<2 ✓
+
+### TTS 依赖（待安装）
+- CosyVoice2 CLI - 未安装 ✗
+- 其他依赖 - 已安装 ✓
+
+---
+
+## 模型路径
+
+- ASR 模型: `/app/models/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch`
+- VAD 模型: `/app/models/speech_fsmn_vad_zh-cn-16k-common-pytorch`
+- PUNC 模型: `/app/models/punc_ct-transformer_cn-en-common-vocab471067-large`
+- SPK 模型: `/app/models/speech_campplus_sv_zh-cn_16k-common`
+- TTS 模型: `/app/models/CosyVoice2-0.5B` (待下载)
+- TTSFRD: `/app/models/CosyVoice-ttsfrd` (待下载)
