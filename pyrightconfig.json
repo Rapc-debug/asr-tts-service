@@ -1,0 +1,13 @@
+{
+  "include": ["app"],
+  "exclude": [
+    "**/__pycache__",
+    "**/node_modules",
+    "models",
+    "audio",
+    "venv",
+    ".venv",
+    ".git",
+    "**/.*"
+  ]
+}
