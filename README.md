@@ -122,6 +122,27 @@ curl -F "file=@speech.wav" "http://127.0.0.1:8081/api/v1/asr/recognize?speaker_c
 }
 ```
 
+#### POST /api/v1/asr/jobs
+
+异步提交录音转写。上传格式、大小、时长和 `speaker_count` 与同步接口相同。请求返回 HTTP `202`、`job_id` 和 `Location` 响应头。
+
+```bash
+curl -i -F "file=@speech.wav" http://127.0.0.1:8081/api/v1/asr/jobs
+curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
+```
+
+#### GET /api/v1/asr/jobs/{job_id}
+
+用 `Location` 查询任务。`status` 为 `queued` 或 `running` 时继续轮询，可按 `Retry-After` 指定的秒数等待。`succeeded` 的 `result` 与同步响应一致，`failed` 的 `error` 提供 `status_code` 和 `detail`。找不到任务时返回 HTTP `404`。
+
+默认最多接受 8 个等待或执行中的任务，超额返回 HTTP `503`。单个后台执行线程按提交顺序处理任务，转写时仍使用共享 GPU 推理槽。后台任务额外有一个排队名额。完成后的录音临时文件会被删除，结果保存在服务进程中，默认可查询 15 分钟，最多保留最近 64 份。重启会清空任务状态。
+
+已接收的任务会在等待预算内等模型子进程恢复，再开始推理。默认预算是从受理到开始模型推理的 300 秒，包含后台排队、解码和等待 GPU。在期限内未开始推理的任务标为 `failed`，`error.status_code` 为 `408`，并释放后台队列名额。已进入推理的任务使用单独的推理时限。
+
+#### DELETE /api/v1/asr/jobs/{job_id}
+
+取消尚未开始推理的任务，返回 HTTP `200` 和 `status: "canceled"`。可以重复取消，或通过查询接口读取该状态。取消会释放后台队列名额，排队时立即删除临时录音，解码中的录音由预处理退出后清理。任务已开始推理或已结束时返回 `409`。
+
 #### GET /api/v1/asr/health
 健康检查
 
@@ -164,6 +185,19 @@ curl -F "file=@speech.wav" "http://127.0.0.1:8081/api/v1/asr/recognize?speaker_c
 
 **响应**: audio/wav 文件
 
+#### POST /api/v1/tts/synthesize/stream
+
+流式合成。请求字段与 WAV 接口相同，语速支持 `1.0`。首块音频就绪后，接口开始传输原始 PCM，可边接收边播放。响应头 `X-Audio-Format`、`X-Audio-Sample-Rate` 和 `X-Audio-Channels` 给出 `s16le`、采样率和声道数。当前模型输出 24 kHz 单声道。HTTP 分块边界可以落在两个采样字节之间，播放器需要保留余下的字节。
+
+```bash
+curl --no-buffer -H 'Content-Type: application/json' \
+  -d '{"text":"这段语音会逐块返回。"}' \
+  http://127.0.0.1:8081/api/v1/tts/synthesize/stream -o tts.pcm
+ffmpeg -f s16le -ar 24000 -ac 1 -i tts.pcm tts.wav
+```
+
+首块音频前的错误仍返回 JSON 和相应的 HTTP 状态码。传输开始后发生故障时，连接会提前结束，客户端应将截断当作未完成。每次写入客户端默认最多等待 10 秒，待发送缓冲区最多保留 8 块音频。客户端断开、写入超时或缓冲区满时结束该连接，服务继续收完当前模型响应并释放 GPU。模型本身超时仍会触发推理进程恢复。
+
 #### GET /api/v1/tts/speakers
 获取已配置的说话人列表。读取列表无需加载合成模型。
 
@@ -193,13 +227,15 @@ curl -F "file=@speech.wav" "http://127.0.0.1:8081/api/v1/asr/recognize?speaker_c
 }
 ```
 
-ASR 和 TTS 共享每进程一个推理槽，默认按先到先服务等待，最多 3 个请求，每个最多等待 6 秒。队列已满或等待超时时响应 HTTP 503，并返回 `Retry-After: 1`。等待时间和长度都可以配置，任一个设为 0 即关闭排队。GPU 部署使用一个 Uvicorn worker。
+ASR 的文件复制与 FFmpeg 解码占用独立的 CPU 预处理槽，默认可同时处理两项，最多等待 0.5 秒。解码完成后才进入 ASR 和 TTS 共享的单 GPU 推理队列。已有后台任务等待时，最多让 3 个前台请求先获得 GPU，随后给后台任务一次机会。前台通常在 ASR 和 TTS 间交替，同类按入队顺序执行。普通转写中，至多连续处理两条 10 秒以内的短录音。如果等待中的 TTS 距离排队截止不到 0.5 秒，就先执行 TTS。
+
+同步和流式接口使用前台队列，默认最多 3 个等待名额，每个最多等待 6 秒。预处理繁忙、推理队列已满或等待超时时响应 HTTP 503，并返回 `Retry-After: 1`。将同步等待时间或长度设为 0 可以关闭同步排队。GPU 部署使用一个 Uvicorn worker。
 
 模型运行在独立的子进程中。推理默认最多执行 120 秒，超时请求返回 HTTP 504，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
 
 恢复期间，`/health` 和 `/api/v1/asr/health` 返回 503，`/live` 仍返回 200。`/health` 提供当前恢复次数 `recovery_attempt`。重试耗尽时，`/live` 返回 HTTP 503 和 `restart_required`，可以用作部署端的存活探针。
 
-两个 TTS 合成接口都在解析前限制请求体，默认 16 KiB，超过后返回 HTTP 413。文本长度限制仍为 1000 字符。
+所有 TTS 合成接口都在解析前限制请求体，默认 16 KiB，超过后返回 HTTP 413。文本长度限制为 1000 字符。
 
 ### TTS 预热与就绪检查
 
@@ -209,7 +245,7 @@ ASR 和 TTS 共享每进程一个推理槽，默认按先到先服务等待，�
 
 `GET /api/v1/tts/ready` 在 TTS 就绪时返回 HTTP 200 和 `{"status":"ready"}`。依赖缺失、尚未加载、正在加载、初始化失败、进程恢复或冷却时返回 HTTP 503，并提供对应状态 `disabled`、`cold`、`loading`、`failed`、`recovering` 或 `cooldown`。就绪检查不加载模型，也不占推理槽。
 
-响应头 `X-Request-ID` 可用于查找同一次请求的日志。服务会记录 HTTP 总耗时、排队耗时、音频解码、模型推理和错误类型。项目启动命令使用路由模板记录 HTTP 日志，CosyVoice 的合成文本日志已过滤。
+响应头 `X-Request-ID` 可用于查找同一次请求的日志。服务会记录 HTTP 总耗时、排队耗时、音频解码、模型推理、流式 TTS 首块耗时和错误类型。非流式 TTS 还会记录模型就绪开销、模型生成、WAV 编码和进程间传输开销。后台转写沿用提交请求的 ID。项目启动命令使用路由模板记录 HTTP 日志，CosyVoice 的合成文本日志已过滤。
 
 ## 环境变量
 
@@ -224,12 +260,21 @@ ASR 和 TTS 共享每进程一个推理槽，默认按先到先服务等待，�
 | ASR_AUDIO_DIR | 项目下的 `audio/` | 路径识别允许访问的目录 |
 | ASR_MAX_AUDIO_BYTES | 26214400 | 单个音频的字节上限 |
 | ASR_MAX_AUDIO_SECONDS | 300 | 音频时长上限（秒） |
+| ASR_PREPROCESS_SLOTS | 2 | 文件复制和音频解码的并发上限 |
+| ASR_PREPROCESS_WAIT_SECONDS | 0.5 | 同步请求等待预处理槽的最长时间（秒） |
+| ASR_MAX_PENDING_JOBS | 8 | 等待及执行中的异步任务总数上限 |
+| ASR_MAX_JOB_RESULTS | 64 | 保留的已完成或失败任务数上限 |
+| ASR_JOB_RESULT_TTL_SECONDS | 900 | 任务结果保留时间（秒） |
+| ASR_JOB_WAIT_SECONDS | 300 | 从异步任务受理到开始模型推理的最长时间（秒） |
 | TTS_MODEL_PATH | 项目下的 `models/CosyVoice2-0.5B` | TTS 模型目录 |
 | TTS_SPEAKERS_FILE | 空 | 音色配置 JSON 文件 |
 | TTS_PRELOAD | 0 | 设为 1 后启动时加载并预热 TTS |
 | TTS_MAX_BODY_BYTES | 16384 | TTS 合成 JSON 请求体字节上限 |
+| TTS_STREAM_WRITE_SECONDS | 10 | 流式 TTS 单次向客户端写入的时限（秒） |
 | INFERENCE_MAX_WAITERS | 3 | 每个进程允许等待的请求数 |
 | INFERENCE_WAIT_SECONDS | 6 | 请求等待推理槽的最长时间（秒） |
+| INFERENCE_FOREGROUND_BURST | 3 | 后台任务等待期间允许优先执行的前台请求数，设为 0 时后台优先 |
+| INFERENCE_SHORT_ASR_BURST | 2 | 前台 TTS 等待期间可连续优先执行的短 ASR 数，设为 0 时关闭短录音优先 |
 | INFERENCE_STARTUP_SECONDS | 180 | 模型子进程 ASR 启动时限（秒） |
 | INFERENCE_EXECUTION_SECONDS | 120 | 单次模型执行时限（秒），包含首次 TTS 加载 |
 | INFERENCE_RECOVERY_ATTEMPTS | 3 | 模型子进程自动恢复的尝试次数 |
@@ -248,6 +293,24 @@ uv pip install --python .\venv\tts\Scripts\python.exe -r requirements-test.txt
 ```
 
 GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并构建 ASR 镜像来检查应用导入。GPU 实机验收由 `scripts/smoke-docker.sh` 完成。
+
+### Windows 本机 GPU 压测
+
+为脚本提供含清晰语音的 16 kHz 单声道 PCM16 WAV。它会在本机临时端口启动服务并预热 TTS，每轮同时发出两个短 ASR、一个中等 ASR、一个长 ASR 和两个 TTS 请求。报告记录每种请求的结果、成功请求延迟 P95、队列满与等待超时。`--extended` 会额外检查异步转写和流式 TTS 的首块音频。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py .\audio\smoke-asr.wav --rounds 3 --extended --report .\tmp\benchmark.json
+```
+
+对比两个版本时，使用相同的 WAV、轮数和队列配置。`--async-long` 把每轮的长录音改为异步任务，报告同时记录提交耗时和从提交到获得转写结果的耗时。可用 `--short-wav` 提供独立的短录音。`--app-dir` 可指定另一个含 `app/` 的代码目录，沿用当前项目的环境和模型。
+
+用 `--medium-mode async` 也把中等录音改为异步。`--medium-mode compare` 在同一轮预热后交替测试中等录音的同步和异步提交方式，`--rounds` 表示每种方式的轮数。两种方式使用相同音频、GPU 和队列配置。对于批量上传，可直接使用异步接口保留任务 ID，按 `Retry-After` 轮询结果。
+
+固定中等录音走 `sync` 或 `async` 后，可用 `--compare-short-asr` 在同一个已预热的服务上交替比较普通调度和短录音优先。报告按策略统计完成数、各类超时和延迟。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py .\audio\smoke-asr.wav --rounds 5 --async-long --medium-mode compare --extended --report .\tmp\benchmark-medium.json
+```
 
 ## 项目结构
 

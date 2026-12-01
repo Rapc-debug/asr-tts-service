@@ -4,10 +4,11 @@ import logging
 import math
 import multiprocessing
 import os
+from contextlib import closing
 from dataclasses import dataclass, replace
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, perf_counter
 
 from app.telemetry import request_id
 
@@ -16,6 +17,10 @@ logger = logging.getLogger("uvicorn.error.service")
 
 class WorkerUnavailable(RuntimeError):
     pass
+
+
+class WorkerNotReady(WorkerUnavailable):
+    """The worker rejected a call before sending it to the model process."""
 
 
 class TTSOnCooldown(WorkerUnavailable):
@@ -63,7 +68,16 @@ def serve_models(connection):
                 elif operation == "asr":
                     result = get_asr_service().recognize(**arguments)
                 elif operation == "tts":
-                    result = get_tts_service().synthesize(**arguments)
+                    started = perf_counter()
+                    model = get_tts_service()
+                    timings = {"tts_model_ready": (perf_counter() - started) * 1000}
+                    result = model.synthesize(**arguments, timings=timings)
+                    result["_worker_ms"] = (perf_counter() - started) * 1000
+                    result["_timings"] = timings
+                elif operation == "tts_stream":
+                    for chunk in get_tts_service().stream_pcm(**arguments):
+                        connection.send(("chunk", chunk, tts_status()))
+                    result = None
                 elif operation == "warmup":
                     get_tts_service(warm_up=True)
                     result = None
@@ -148,6 +162,19 @@ class InferenceWorker:
             return self._health if self._health is not current else WorkerHealth(state="recovering")
         return current
 
+    def wait_until_ready(self, deadline: float, *, stop: Event | None = None):
+        while not self._closing.is_set() and (stop is None or not stop.is_set()):
+            state = self.health().state
+            if state == "ready":
+                return
+            remaining = deadline - monotonic()
+            if state not in ("starting", "recovering") or remaining <= 0:
+                break
+            self._closing.wait(min(remaining, 0.1))
+            if monotonic() >= deadline:
+                break
+        raise WorkerNotReady("Model process did not become ready within the wait budget")
+
     def start(self):
         with self._lock:
             self._closing.clear()
@@ -188,65 +215,110 @@ class InferenceWorker:
             raise
 
     def _exchange(self, operation: str, arguments: dict, seconds: float):
+        with closing(self._messages(operation, arguments, seconds)) as messages:
+            return next(messages)
+
+    def _messages(self, operation: str, arguments: dict, seconds: float):
         connection = self._connection
         identifier = request_id.get()
         replies = Queue(maxsize=1)
+        stopped = Event()
+
+        def enqueue(ok, reply):
+            while not stopped.is_set():
+                try:
+                    replies.put((ok, reply), timeout=0.2)
+                    return True
+                except Full:
+                    continue
+            return False
 
         def transfer():
             try:
                 connection.send((operation, arguments, identifier))
-                replies.put((True, connection.recv()))
+                while not stopped.is_set():
+                    reply = connection.recv()
+                    if not enqueue(True, reply) or reply[0] != "chunk":
+                        return
             except Exception as exc:
-                replies.put((False, exc))
+                enqueue(False, exc)
 
         # Even a stalled send or a partially received reply is subject to the deadline.
         deadline = monotonic() + seconds
         Thread(target=transfer, name="model-ipc", daemon=True).start()
-        while not self._closing.is_set():
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise WorkerTimeout(f"{operation} exceeded its execution deadline")
-            try:
-                ok, reply = replies.get(timeout=min(remaining, 0.2))
-            except Empty:
-                continue
-            if not ok:
-                raise WorkerUnavailable("Model process disconnected") from reply
-            return reply
-        raise WorkerUnavailable("Model process is shutting down")
+        try:
+            while not self._closing.is_set():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise WorkerTimeout(f"{operation} exceeded its execution deadline")
+                try:
+                    ok, reply = replies.get(timeout=min(remaining, 0.2))
+                except Empty:
+                    continue
+                if not ok:
+                    raise WorkerUnavailable("Model process disconnected") from reply
+                yield reply
+                if reply[0] != "chunk":
+                    return
+            raise WorkerUnavailable("Model process is shutting down")
+        finally:
+            stopped.set()
 
     def call(self, operation: str, **arguments):
-        is_tts = operation in ("tts", "warmup")
+        result, = self._execute(operation, arguments)
+        return result
+
+    def stream(self, **arguments):
+        return self._execute("tts_stream", arguments)
+
+    def _execute(self, operation: str, arguments: dict):
+        is_tts = operation in ("tts", "tts_stream", "warmup")
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
             raise TTSOnCooldown(retry_after)
         if self.health().state != "ready":
-            raise WorkerUnavailable("Model process is unavailable")
+            raise WorkerNotReady("Model process is unavailable")
         with self._lock:
             retry_after = self.tts_retry_after() if is_tts else 0
             if retry_after:
                 raise TTSOnCooldown(retry_after)
             if self._health.state != "ready" or self._closing.is_set():
-                raise WorkerUnavailable("Model process is unavailable")
+                raise WorkerNotReady("Model process is unavailable")
             tts = self._health.tts
             if is_tts and tts in ("cold", "failed"):
                 self._health = replace(self._health, tts="loading")
-            try:
-                status, result, tts = self._exchange(operation, arguments, self.execution_seconds)
-            except (WorkerTimeout, WorkerUnavailable) as exc:
-                if not self._closing.is_set():
-                    if is_tts and isinstance(exc, WorkerTimeout):
-                        self._record_tts_timeout()
-                    self._schedule_recovery()
-                raise
-            self._health = replace(self._health, tts=tts)
+            discarded = False
+            with closing(self._messages(operation, arguments, self.execution_seconds)) as replies:
+                while True:
+                    try:
+                        status, result, tts = next(replies)
+                    except (WorkerTimeout, WorkerUnavailable) as exc:
+                        if not self._closing.is_set():
+                            if is_tts and isinstance(exc, WorkerTimeout):
+                                self._record_tts_timeout()
+                            self._schedule_recovery()
+                        if discarded:
+                            return
+                        raise
+                    self._health = replace(self._health, tts=tts)
+                    if status != "chunk":
+                        break
+                    if not discarded:
+                        try:
+                            yield result
+                        except GeneratorExit:
+                            # Finish the in-flight model call, releasing its internal streaming state.
+                            discarded = True
+            if status == "ok" and is_tts:
+                self._reset_tts_timeouts()
+            if discarded:
+                return
             if status == "unavailable":
                 raise WorkerUnavailable(str(result))
             if status == "error":
                 raise ModelFailure(str(result))
-            if is_tts:
-                self._reset_tts_timeouts()
-            return result
+            if operation != "tts_stream":
+                yield result
 
     def _schedule_recovery(self):
         self._health = WorkerHealth(state="recovering", tts="recovering")

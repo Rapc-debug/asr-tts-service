@@ -2,7 +2,8 @@ import math
 import os
 from collections import deque
 from contextlib import contextmanager
-from threading import Condition
+from dataclasses import dataclass
+from threading import Condition, Event
 from time import monotonic, perf_counter
 
 from fastapi import HTTPException
@@ -10,42 +11,103 @@ from fastapi import HTTPException
 from app.telemetry import record_stage
 
 
+@dataclass(eq=False)
+class Waiter:
+    kind: str | None
+    background: bool
+    deadline: float
+    short_asr: bool
+
+
 class InferenceQueue:
     """Admit a bounded number of waiters while keeping one active inference."""
 
-    def __init__(self, max_waiters: int, wait_seconds: float):
-        if max_waiters < 0 or not math.isfinite(wait_seconds) or wait_seconds < 0:
+    def __init__(self, max_waiters: int, wait_seconds: float, *, job_wait_seconds: float = 300,
+                 foreground_burst: int = 3, short_asr_burst: int = 2):
+        if min(max_waiters, foreground_burst, short_asr_burst) < 0 or any(
+            not math.isfinite(value) or value < 0 for value in (wait_seconds, job_wait_seconds)
+        ):
             raise ValueError("Inference queue limits must be finite and non-negative")
         self.max_waiters = max_waiters
         self.wait_seconds = wait_seconds
+        self.job_wait_seconds = job_wait_seconds
+        self.foreground_burst = foreground_burst
+        self.short_asr_burst = short_asr_burst
         self._ready = Condition()
         self._waiting = deque()
         self._active = False
+        self._last_kind = None
+        self._foreground_passes = 0
+        self._short_asr_passes = 0
+
+    def _next_waiter(self):
+        batch = next((waiter for waiter in self._waiting if waiter.background), None)
+        foreground = [waiter for waiter in self._waiting if not waiter.background]
+        if batch is not None and (not foreground or self._foreground_passes >= self.foreground_burst):
+            return batch
+        if self.short_asr_burst:
+            first_asr = next((waiter for waiter in foreground if waiter.kind == "asr"), None)
+            first_tts = next((waiter for waiter in foreground if waiter.kind == "tts"), None)
+            if first_asr is not None and first_asr.short_asr and first_tts is not None:
+                # Leave time for the waiting TTS to enter before its queue deadline.
+                if self._short_asr_passes >= self.short_asr_burst or first_tts.deadline - monotonic() <= 0.5:
+                    return first_tts
+                return first_asr
+        first = foreground[0]
+        if first.kind is None or first.kind != self._last_kind:
+            return first
+        return next((waiter for waiter in foreground if waiter.kind not in (None, first.kind)), first)
 
     @contextmanager
-    def slot(self):
+    def slot(self, *, kind: str | None = None, background: bool = False, short_asr: bool = False,
+             deadline: float | None = None, stop: Event | None = None):
         started = perf_counter()
         with self._ready:
+            if stop is not None and stop.is_set():
+                raise self._busy()
             if self._active or self._waiting:
-                if self.wait_seconds == 0 or len(self._waiting) >= self.max_waiters:
+                wait_seconds = self.job_wait_seconds if background else self.wait_seconds
+                # Reserve one additional waiting position for the job runner.
+                limit = 1 if background else self.max_waiters
+                waiting = sum(waiter.background == background for waiter in self._waiting)
+                if wait_seconds == 0 or waiting >= limit:
                     record_stage("queue", started, "full")
                     raise self._busy()
-                position = object()
+                wait_until = monotonic() + wait_seconds
+                if deadline is not None:
+                    wait_until = min(deadline, wait_until)
+                position = Waiter(kind, background, wait_until, short_asr)
+                if background:
+                    self._foreground_passes = 0
                 self._waiting.append(position)
-                deadline = monotonic() + self.wait_seconds
                 try:
                     while True:
-                        remaining = deadline - monotonic()
+                        if stop is not None and stop.is_set():
+                            record_stage("queue", started, "canceled")
+                            raise self._busy()
+                        remaining = wait_until - monotonic()
                         if remaining <= 0:
                             record_stage("queue", started, "timeout")
                             raise self._busy()
-                        if not self._active and self._waiting[0] is position:
+                        if not self._active and self._next_waiter() is position:
                             break
-                        self._ready.wait(remaining)
+                        self._ready.wait(min(remaining, 0.1) if stop is not None else remaining)
                 finally:
                     self._waiting.remove(position)
                     self._ready.notify_all()
             self._active = True
+            if background:
+                self._foreground_passes = 0
+            else:
+                self._last_kind = kind
+                waiting_tts = any(waiter.kind == "tts" for waiter in self._waiting)
+                if kind == "tts" or not waiting_tts:
+                    self._short_asr_passes = 0
+                elif short_asr:
+                    self._short_asr_passes += 1
+                self._foreground_passes = self._foreground_passes + 1 if any(
+                    waiter.background for waiter in self._waiting
+                ) else 0
         try:
             record_stage("queue", started)
             yield
@@ -63,8 +125,12 @@ class InferenceQueue:
         )
 
 
+ASR_JOB_WAIT_SECONDS = float(os.getenv("ASR_JOB_WAIT_SECONDS", "300"))
 _inference_queue = InferenceQueue(
     max_waiters=int(os.getenv("INFERENCE_MAX_WAITERS", "3")),
     wait_seconds=float(os.getenv("INFERENCE_WAIT_SECONDS", "6")),
+    job_wait_seconds=ASR_JOB_WAIT_SECONDS,
+    foreground_burst=int(os.getenv("INFERENCE_FOREGROUND_BURST", "3")),
+    short_asr_burst=int(os.getenv("INFERENCE_SHORT_ASR_BURST", "2")),
 )
 inference_slot = _inference_queue.slot

@@ -2,13 +2,21 @@
 
 import logging
 import math
+import os
+from contextlib import closing, contextmanager
+from time import perf_counter
 
+from anyio import (
+    BrokenResourceError, ClosedResourceError, EndOfStream, WouldBlock,
+    create_memory_object_stream, create_task_group, fail_after, from_thread,
+)
 from fastapi import APIRouter, HTTPException, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.inference import inference_slot
-from app.telemetry import measure_stage
+from app.telemetry import measure_stage, record_duration, record_stage
 from app.tts.service import (
     COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, speaker_references,
 )
@@ -17,6 +25,14 @@ from app.worker import ModelFailure, TTSOnCooldown, WorkerTimeout, WorkerUnavail
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/tts", tags=["TTS"])
 MAX_TEXT_LENGTH = 1000
+STREAM_WRITE_SECONDS = float(os.getenv("TTS_STREAM_WRITE_SECONDS", "10"))
+STREAM_BUFFER_CHUNKS = 8
+if not math.isfinite(STREAM_WRITE_SECONDS) or STREAM_WRITE_SECONDS <= 0:
+    raise ValueError("TTS_STREAM_WRITE_SECONDS must be finite and positive")
+
+
+class StreamDeliveryError(RuntimeError):
+    pass
 
 
 class TTSRequest(BaseModel):
@@ -49,7 +65,7 @@ def _cooldown_response(retry_after: int):
     )
 
 
-def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
+def _validate_request(request: TTSRequest) -> tuple[str, str]:
     if not COSYVOICE_AVAILABLE:
         raise HTTPException(status_code=503, detail="CosyVoice2 依赖未安装")
 
@@ -70,21 +86,120 @@ def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
     speaker = default if request.speaker is None else request.speaker
     if speaker not in references:
         raise HTTPException(status_code=400, detail="音色不可用，请查看 /api/v1/tts/speakers")
+    return text, speaker
 
-    with inference_slot():
-        try:
-            with measure_stage("tts_inference"):
-                return worker.call(
-                    "tts", text=text, speaker=speaker, speed=request.speed, include_audio=include_audio,
-                )
-        except WorkerTimeout as exc:
-            raise HTTPException(status_code=504, detail="语音合成超时，推理进程正在恢复") from exc
-        except TTSOnCooldown as exc:
-            raise _cooldown_response(exc.retry_after) from exc
-        except WorkerUnavailable as exc:
-            raise HTTPException(status_code=503, detail="TTS 模型或推理进程未就绪", headers={"Retry-After": "1"}) from exc
-        except ModelFailure as exc:
-            raise HTTPException(status_code=500, detail="语音合成失败") from exc
+
+@contextmanager
+def _tts_errors():
+    try:
+        yield
+    except WorkerTimeout as exc:
+        raise HTTPException(status_code=504, detail="语音合成超时，推理进程正在恢复") from exc
+    except TTSOnCooldown as exc:
+        raise _cooldown_response(exc.retry_after) from exc
+    except WorkerUnavailable as exc:
+        raise HTTPException(status_code=503, detail="TTS 模型或推理进程未就绪", headers={"Retry-After": "1"}) from exc
+    except ModelFailure as exc:
+        raise HTTPException(status_code=500, detail="语音合成失败") from exc
+
+
+def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
+    text, speaker = _validate_request(request)
+    with inference_slot(kind="tts"), _tts_errors(), measure_stage("tts_inference"):
+        started = perf_counter()
+        result = worker.call("tts", text=text, speaker=speaker, speed=request.speed, include_audio=include_audio)
+        elapsed = (perf_counter() - started) * 1000
+        for stage, duration in result.pop("_timings", {}).items():
+            record_duration(stage, duration)
+        worker_ms = result.pop("_worker_ms", None)
+        if worker_ms is not None:
+            record_duration("tts_ipc_overhead", max(0, elapsed - worker_ms))
+        return result
+
+
+def _stream_pcm(text: str, speaker: str):
+    started = perf_counter()
+    with inference_slot(kind="tts"), _tts_errors(), measure_stage("tts_stream"):
+        with closing(worker.stream(text=text, speaker=speaker)) as chunks:
+            first = next(chunks, None)
+            if first is None:
+                raise ModelFailure("CosyVoice2 did not return audio")
+            record_stage("tts_first_audio", started)
+            yield first
+            yield from chunks
+
+
+class PCMResponse(StreamingResponse):
+    media_type = "application/octet-stream"
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+        super().__init__((), headers={
+            "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+            "X-Audio-Format": "s16le", "X-Audio-Channels": "1",
+        })
+
+    async def __call__(self, scope, receive, send):
+        output, pending = create_memory_object_stream(STREAM_BUFFER_CHUNKS)
+        producer_error = None
+
+        def produce():
+            nonlocal producer_error
+            # Keep reading from the model independently of ASGI network writes.
+            with closing(self.chunks):
+                try:
+                    for chunk in self.chunks:
+                        from_thread.run_sync(output.send_nowait, chunk)
+                except WouldBlock:
+                    producer_error = StreamDeliveryError("client_backpressure")
+                except (BrokenResourceError, ClosedResourceError):
+                    pass
+                except Exception as exc:
+                    producer_error = exc
+                finally:
+                    from_thread.run_sync(output.close)
+
+        async def write(message):
+            try:
+                with fail_after(STREAM_WRITE_SECONDS):
+                    await send(message)
+            except TimeoutError as exc:
+                raise StreamDeliveryError("client_timeout") from exc
+
+        async def watch_disconnect():
+            await self.listen_for_disconnect(receive)
+            group.cancel_scope.cancel()
+
+        error = None
+        started = perf_counter()
+        async with create_task_group() as group:
+            group.start_soon(run_in_threadpool, produce)
+            group.start_soon(watch_disconnect)
+            try:
+                async with pending:
+                    try:
+                        sample_rate, first_chunk = await pending.receive()
+                    except EndOfStream:
+                        raise producer_error or HTTPException(500, "语音合成未返回音频") from None
+                    self.headers["X-Audio-Sample-Rate"] = str(sample_rate)
+                    started = perf_counter()
+                    await write({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+                    await write({"type": "http.response.body", "body": first_chunk, "more_body": True})
+                    async for _, pcm in pending:
+                        await write({"type": "http.response.body", "body": pcm, "more_body": True})
+                    if producer_error is not None:
+                        raise producer_error
+                    await write({"type": "http.response.body", "body": b"", "more_body": False})
+                    record_stage("tts_stream_delivery", started)
+            except Exception as exc:
+                # Raise outside the task group so pre-header HTTP errors keep their status codes.
+                error = exc
+                if isinstance(exc, StreamDeliveryError):
+                    record_stage("tts_stream_delivery", started, str(exc))
+            finally:
+                group.cancel_scope.cancel()
+        if error is not None:
+            raise error
 
 
 @router.post("/synthesize", response_model=TTSResponse)
@@ -103,6 +218,14 @@ def synthesize_audio(request: TTSRequest):
         result["audio"], media_type="audio/wav",
         headers={"Content-Disposition": "attachment; filename=tts_output.wav"},
     )
+
+
+@router.post("/synthesize/stream", status_code=200, response_class=PCMResponse)
+def synthesize_stream(request: TTSRequest):
+    text, speaker = _validate_request(request)
+    if request.speed != 1.0:
+        raise HTTPException(status_code=400, detail="流式合成仅支持 1.0 倍语速")
+    return PCMResponse(_stream_pcm(text, speaker))
 
 
 @router.get("/speakers")

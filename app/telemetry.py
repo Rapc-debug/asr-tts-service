@@ -12,11 +12,15 @@ logger = logging.getLogger("uvicorn.error.service")
 request_id = ContextVar("request_id", default="-")
 
 
-def record_stage(stage: str, started: float, outcome: str = "ok") -> None:
+def record_duration(stage: str, duration_ms: float, outcome: str = "ok") -> None:
     logger.info(
         "request_id=%s stage=%s duration_ms=%.1f outcome=%s",
-        request_id.get(), stage, (perf_counter() - started) * 1000, outcome,
+        request_id.get(), stage, duration_ms, outcome,
     )
+
+
+def record_stage(stage: str, started: float, outcome: str = "ok") -> None:
+    record_duration(stage, (perf_counter() - started) * 1000, outcome)
 
 
 @contextmanager

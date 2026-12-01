@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import patch
 
-from app.worker import InferenceWorker, TTSOnCooldown, WorkerTimeout, WorkerUnavailable
+from app.worker import InferenceWorker, TTSOnCooldown, WorkerHealth, WorkerNotReady, WorkerTimeout, WorkerUnavailable
 
 
 def fake_model_process(connection, boot_log=None, failing_boots=()):
@@ -17,6 +17,13 @@ def fake_model_process(connection, boot_log=None, failing_boots=()):
                 sleep(60)
             if operation == "exit":
                 os._exit(7)
+            if operation == "tts_stream":
+                connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
+                if arguments.get("hang"):
+                    sleep(60)
+                connection.send(("chunk", (24000, b"\x02\x00"), "ready"))
+                connection.send(("ok", None, "ready"))
+                continue
             if operation == "boot" and boot_log is not None:
                 count = int(boot_log.read_text()) + 1
                 boot_log.write_text(str(count))
@@ -28,6 +35,15 @@ def fake_model_process(connection, boot_log=None, failing_boots=()):
 
 
 class WorkerTests(TestCase):
+    def test_wait_for_ready_stops_at_deadline_or_terminal_state(self):
+        runtime = InferenceWorker(startup_seconds=1, execution_seconds=1)
+        runtime._health = WorkerHealth(state="recovering")
+        with self.assertRaises(WorkerNotReady):
+            runtime.wait_until_ready(monotonic() + 0.02)
+        runtime._health = WorkerHealth(state="failed")
+        with self.assertRaises(WorkerNotReady):
+            runtime.wait_until_ready(monotonic() + 10)
+
     def _wait_out_recovery(self, runtime):
         deadline = monotonic() + 12
         while runtime.health().state == "recovering" and monotonic() < deadline:
@@ -70,6 +86,23 @@ class WorkerTests(TestCase):
         previous_pid = runtime.call("pid")
         with self.assertRaises(WorkerUnavailable):
             runtime.call("exit")
+        self._wait_for_ready(runtime)
+        self.assertNotEqual(runtime.call("pid"), previous_pid)
+
+    def test_stream_close_drains_and_later_timeout_recovers(self):
+        runtime = InferenceWorker(startup_seconds=20, execution_seconds=0.6, target=fake_model_process)
+        self.addCleanup(runtime.close)
+        runtime.start()
+        previous_pid = runtime.call("pid")
+        stream = runtime.stream()
+        self.assertEqual(next(stream), (24000, b"\x01\x00"))
+        stream.close()
+        self.assertEqual(runtime.call("pid"), previous_pid)
+
+        stream = runtime.stream(hang=True)
+        self.assertEqual(next(stream), (24000, b"\x01\x00"))
+        with self.assertRaises(WorkerTimeout):
+            next(stream)
         self._wait_for_ready(runtime)
         self.assertNotEqual(runtime.call("pid"), previous_pid)
 

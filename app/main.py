@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.asr_routes import router as asr_router
 from app.api.tts_routes import router as tts_router
+from app.asr.jobs import asr_jobs
 from app.request_limits import RequestBodyLimit
 from app.telemetry import RequestTelemetry
 from app.tts.service import COSYVOICE_AVAILABLE, TTS_PRELOAD
@@ -28,9 +29,13 @@ async def lifespan(app: FastAPI):
             except (ModelFailure, WorkerTimeout, WorkerUnavailable):
                 # Optional warmup failures do not abort API startup.
                 pass
+        asr_jobs.start()
         yield
     finally:
-        await run_in_threadpool(worker.close)
+        try:
+            await run_in_threadpool(worker.close)
+        finally:
+            await run_in_threadpool(asr_jobs.close)
 
 app = FastAPI(
     title="ASR-TTS Service",
@@ -48,7 +53,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Audio-Format", "X-Audio-Channels", "X-Audio-Sample-Rate", "Location", "Retry-After"],
 )
 app.add_middleware(RequestTelemetry)
 

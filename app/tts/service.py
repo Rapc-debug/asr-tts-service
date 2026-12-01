@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 
 from app.telemetry import cosyvoice_text_filter, measure_stage
 
@@ -89,10 +89,32 @@ class TTSService:
         speaker = next(iter(speaker_references()))
         self.synthesize("你好，语音服务正在预热。", speaker, include_audio=False)
 
+    def stream_pcm(self, text: str, speaker: str):
+        import torch
+
+        model = self.model.model
+        initial_hop = model.token_hop_len
+        has_audio = False
+        try:
+            for output in self.model.inference_zero_shot(
+                text, "", "", zero_shot_spk_id=speaker, stream=True,
+            ):
+                samples = output["tts_speech"]
+                if samples.numel():
+                    has_audio = True
+                    pcm = samples.float().mul(32768).round().clamp(-32768, 32767).to(torch.int16)
+                    yield self.model.sample_rate, pcm.cpu().numpy().astype("<i2", copy=False).tobytes()
+        finally:
+            # The pinned CosyVoice2 implementation grows the token hop in-place while streaming.
+            model.token_hop_len = initial_hop
+        if not has_audio:
+            raise RuntimeError("CosyVoice2 did not return audio")
+
     def synthesize(
         self, text: str, speaker: str = DEFAULT_SPEAKER, speed: float = 1.0,
-        *, include_audio: bool = True,
+        *, include_audio: bool = True, timings: dict[str, float] | None = None,
     ) -> dict:
+        started = perf_counter()
         chunks = []
         has_audio = False
         for output in self.model.inference_zero_shot(
@@ -105,8 +127,11 @@ class TTSService:
                     chunks.append(chunk)
         if not has_audio:
             raise RuntimeError("CosyVoice2 did not return audio")
+        if timings is not None:
+            timings["tts_model_generate"] = (perf_counter() - started) * 1000
         result = {"text": text, "speaker": speaker, "speed": speed}
         if include_audio:
+            started = perf_counter()
             import torch
             import torchaudio
 
@@ -116,6 +141,8 @@ class TTSService:
                 format="wav", encoding="PCM_S", bits_per_sample=16,
             )
             result["audio"] = audio.getvalue()
+            if timings is not None:
+                timings["tts_wav_encode"] = (perf_counter() - started) * 1000
         return result
 
 

@@ -24,10 +24,10 @@ class RequestBodyLimit:
         root = scope.get("root_path", "")
         if root and path.startswith(root + "/"):
             path = path[len(root):]
-        if path == "/api/v1/asr/recognize":
+        if path in ("/api/v1/asr/recognize", "/api/v1/asr/jobs"):
             maximum = MAX_UPLOAD_BODY_BYTES
             detail = f"上传文件不得超过 {MAX_AUDIO_BYTES} 字节"
-        elif path in ("/api/v1/tts/synthesize", "/api/v1/tts/synthesize/audio"):
+        elif path in ("/api/v1/tts/synthesize", "/api/v1/tts/synthesize/audio", "/api/v1/tts/synthesize/stream"):
             maximum = MAX_TTS_BODY_BYTES
             detail = f"TTS 请求体不得超过 {maximum} 字节"
         else:

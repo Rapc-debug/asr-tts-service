@@ -1,21 +1,27 @@
 """ASR endpoints and audio input limits."""
 
 import logging
+import math
 import os
 import subprocess
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore
+from time import monotonic, perf_counter
 from typing import Annotated, Literal
 
 import numpy as np
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.asr.jobs import Job, asr_jobs
 from app.inference import inference_slot
 from app.request_limits import MAX_AUDIO_BYTES
-from app.telemetry import measure_stage
-from app.worker import ModelFailure, WorkerTimeout, WorkerUnavailable, worker
+from app.telemetry import measure_stage, record_stage
+from app.worker import ModelFailure, WorkerNotReady, WorkerTimeout, WorkerUnavailable, worker
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/asr", tags=["ASR"])
@@ -23,6 +29,12 @@ router = APIRouter(prefix="/api/v1/asr", tags=["ASR"])
 AUDIO_DIR = Path(os.getenv("ASR_AUDIO_DIR", Path(__file__).resolve().parents[2] / "audio")).resolve()
 MAX_AUDIO_SECONDS = int(os.getenv("ASR_MAX_AUDIO_SECONDS", 300))
 SAMPLE_RATE = 16000
+SHORT_ASR_SAMPLES = 10 * SAMPLE_RATE
+PREPROCESS_SLOTS = int(os.getenv("ASR_PREPROCESS_SLOTS", "2"))
+PREPROCESS_WAIT_SECONDS = float(os.getenv("ASR_PREPROCESS_WAIT_SECONDS", "0.5"))
+if PREPROCESS_SLOTS < 1 or not math.isfinite(PREPROCESS_WAIT_SECONDS) or PREPROCESS_WAIT_SECONDS < 0:
+    raise ValueError("ASR needs positive preprocessing capacity and a finite, non-negative wait")
+_preprocessing = BoundedSemaphore(PREPROCESS_SLOTS)
 AUDIO_FORMATS = {
     ".wav": "wav",
     ".mp3": "mp3",
@@ -47,6 +59,23 @@ class ASRResponse(BaseModel):
     text: str
     sentences: list
     diarization: DiarizationSummary | None = None
+
+
+class JobAccepted(BaseModel):
+    job_id: str
+    status: Literal["queued"]
+
+
+class JobError(BaseModel):
+    status_code: int
+    detail: str
+
+
+class JobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "succeeded", "failed", "canceled"]
+    result: ASRResponse | None = None
+    error: JobError | None = None
 
 
 SpeakerCount = Annotated[int | None, Query(ge=1, le=15)]
@@ -76,7 +105,30 @@ def _check_asr(speaker_count: int | None):
         raise HTTPException(status_code=400, detail="speaker_count 需要启用说话人分离")
 
 
-def _recognize(path: Path, audio_format: str, speaker_count: int | None) -> ASRResponse:
+@contextmanager
+def _preprocess_slot(*, timeout: float = PREPROCESS_WAIT_SECONDS, job: Job | None = None):
+    started = perf_counter()
+    if job is None:
+        acquired = _preprocessing.acquire(timeout=timeout)
+    else:
+        wait_until = min(job.deadline, monotonic() + timeout)
+        acquired = False
+        while not acquired and monotonic() < wait_until:
+            job.check_waiting()
+            acquired = _preprocessing.acquire(timeout=max(0, min(0.1, wait_until - monotonic())))
+        if not acquired:
+            job.check_waiting()
+    if not acquired:
+        record_stage("asr_preprocess", started, "timeout" if timeout else "full")
+        raise HTTPException(503, "音频预处理繁忙，请稍后重试", headers={"Retry-After": "1"})
+    try:
+        record_stage("asr_preprocess", started)
+        yield
+    finally:
+        _preprocessing.release()
+
+
+def _decode(path: Path, audio_format: str, *, timeout: float = 30) -> np.ndarray:
     input_options = ["-ar", str(SAMPLE_RATE), "-ac", "1"] if audio_format == "s16le" else []
     try:
         with measure_stage("asr_decode"):
@@ -87,7 +139,7 @@ def _recognize(path: Path, audio_format: str, speaker_count: int | None) -> ASRR
                     "-t", str(MAX_AUDIO_SECONDS + 0.05), "-ar", str(SAMPLE_RATE),
                     "-ac", "1", "-f", "s16le", "pipe:1",
                 ],
-                capture_output=True, check=True, timeout=30,
+                capture_output=True, check=True, timeout=timeout,
             ).stdout
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise HTTPException(status_code=400, detail="无法解码音频或解码超时") from exc
@@ -100,10 +152,33 @@ def _recognize(path: Path, audio_format: str, speaker_count: int | None) -> ASRR
     if len(decoded) > MAX_AUDIO_SECONDS * SAMPLE_RATE * 2:
         raise HTTPException(status_code=413, detail=f"音频不得超过 {MAX_AUDIO_SECONDS} 秒")
 
-    samples = np.frombuffer(decoded, dtype="<i2").astype(np.float32) / 32768.0
+    samples = np.frombuffer(decoded, dtype="<i2").astype(np.float32)
+    samples /= 32768.0
+    return samples
+
+
+def _recognize(samples: np.ndarray, speaker_count: int | None, *, job: Job | None = None) -> ASRResponse:
+    short_asr = job is None and samples.size <= SHORT_ASR_SAMPLES and not worker.health().diarization
     try:
-        with measure_stage("asr_inference"):
-            result = worker.call("asr", audio_path=samples, speaker_count=speaker_count)
+        while True:
+            if job is not None:
+                job.check_waiting()
+                worker.wait_until_ready(job.deadline, stop=job.stopped)
+            try:
+                with inference_slot(kind="asr", background=job is not None, short_asr=short_asr,
+                                    deadline=job.deadline if job else None, stop=job.stopped if job else None):
+                    if job is None:
+                        _check_asr(speaker_count)
+                    else:
+                        job.begin_inference()
+                    with measure_stage("asr_inference"):
+                        result = worker.call("asr", audio_path=samples, speaker_count=speaker_count)
+                break
+            except WorkerNotReady:
+                # Only retry calls the worker rejected before dispatching them.
+                if job is None:
+                    raise
+                job.release_inference()
     except WorkerTimeout as exc:
         raise HTTPException(status_code=504, detail="语音识别超时，推理进程正在恢复") from exc
     except WorkerUnavailable as exc:
@@ -113,24 +188,73 @@ def _recognize(path: Path, audio_format: str, speaker_count: int | None) -> ASRR
     return ASRResponse(success=True, message="语音识别完成", **result)
 
 
-@router.post("/recognize", response_model=ASRResponse, response_model_exclude_none=True)
-def recognize_audio(file: UploadFile = File(...), speaker_count: SpeakerCount = None):
+def _validate_upload(file: UploadFile) -> tuple[str, str]:
     suffix = Path(file.filename or "").suffix.lower()
     audio_format = _audio_format(suffix)
     if file.size is not None and file.size > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail=f"上传文件不得超过 {MAX_AUDIO_BYTES} 字节")
+    return suffix, audio_format
 
-    with inference_slot(), TemporaryDirectory(prefix="asr_") as directory:
-        _check_asr(speaker_count)
+
+def _save_upload(file: UploadFile, path: Path):
+    remaining = MAX_AUDIO_BYTES
+    with path.open("wb") as target:
+        while chunk := file.file.read(min(64 * 1024, remaining + 1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise HTTPException(status_code=413, detail=f"上传文件不得超过 {MAX_AUDIO_BYTES} 字节")
+            target.write(chunk)
+
+
+@router.post("/recognize", response_model=ASRResponse, response_model_exclude_none=True)
+def recognize_audio(file: UploadFile = File(...), speaker_count: SpeakerCount = None):
+    suffix, audio_format = _validate_upload(file)
+    _check_asr(speaker_count)
+    with _preprocess_slot(), TemporaryDirectory(prefix="asr_") as directory:
         path = Path(directory) / f"audio{suffix}"
-        remaining = MAX_AUDIO_BYTES
-        with path.open("wb") as target:
-            while chunk := file.file.read(min(64 * 1024, remaining + 1)):
-                remaining -= len(chunk)
-                if remaining < 0:
-                    raise HTTPException(status_code=413, detail=f"上传文件不得超过 {MAX_AUDIO_BYTES} 字节")
-                target.write(chunk)
-        return _recognize(path, audio_format, speaker_count)
+        _save_upload(file, path)
+        samples = _decode(path, audio_format)
+    return _recognize(samples, speaker_count)
+
+
+def _run_job(path: Path, audio_format: str, speaker_count: int | None, job: Job) -> dict:
+    with _preprocess_slot(timeout=30, job=job):
+        job.check_waiting()
+        samples = _decode(path, audio_format, timeout=max(0.001, min(30, job.deadline - monotonic())))
+    return _recognize(samples, speaker_count, job=job).model_dump(exclude_none=True)
+
+
+@router.post("/jobs", status_code=202, response_model=JobAccepted)
+def submit_job(request: Request, file: UploadFile = File(...), speaker_count: SpeakerCount = None):
+    suffix, audio_format = _validate_upload(file)
+    _check_asr(speaker_count)
+    with _preprocess_slot():
+        directory = TemporaryDirectory(prefix="asr_job_")
+        try:
+            path = Path(directory.name) / f"audio{suffix}"
+            _save_upload(file, path)
+            identifier = asr_jobs.submit(directory, partial(_run_job, path, audio_format, speaker_count))
+        except BaseException:
+            directory.cleanup()
+            raise
+    return JSONResponse(
+        {"job_id": identifier, "status": "queued"}, status_code=202,
+        headers={"Location": str(request.url_for("job_status", job_id=identifier)), "Retry-After": "1"},
+    )
+
+
+@router.get("/jobs/{job_id}", response_model=JobStatus)
+def job_status(job_id: str):
+    snapshot = asr_jobs.get(job_id)
+    headers = {"Cache-Control": "no-store"}
+    if snapshot["status"] in ("queued", "running"):
+        headers["Retry-After"] = "1"
+    return JSONResponse(snapshot, headers=headers)
+
+
+@router.delete("/jobs/{job_id}", response_model=JobStatus)
+def cancel_job(job_id: str):
+    return JSONResponse(asr_jobs.cancel(job_id), headers={"Cache-Control": "no-store"})
 
 
 @router.post("/recognize/path", response_model=ASRResponse, response_model_exclude_none=True)
@@ -148,6 +272,7 @@ def recognize_by_path(audio_path: str, speaker_count: SpeakerCount = None):
     if path.stat().st_size > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail=f"音频文件不得超过 {MAX_AUDIO_BYTES} 字节")
 
-    with inference_slot():
-        _check_asr(speaker_count)
-        return _recognize(path, audio_format, speaker_count)
+    _check_asr(speaker_count)
+    with _preprocess_slot():
+        samples = _decode(path, audio_format)
+    return _recognize(samples, speaker_count)

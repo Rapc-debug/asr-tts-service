@@ -62,3 +62,103 @@ class InferenceQueueTests(TestCase):
             self.assertEqual(len(queue._waiting), 0)
         with queue.slot():
             self.assertTrue(queue._active)
+
+    def test_job_has_a_reserved_waiting_position_without_bypassing_fifo(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=2, job_wait_seconds=3)
+        order = []
+
+        def execute(background):
+            with queue.slot(background=background):
+                order.append(background)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            with queue.slot():
+                sync = workers.submit(execute, False)
+                self._wait_until_queued(queue, 1)
+                job = workers.submit(execute, True)
+                self._wait_until_queued(queue, 2)
+                with self.assertRaises(HTTPException):
+                    execute(False)
+            sync.result(timeout=3)
+            job.result(timeout=3)
+        self.assertEqual(order, [False, True])
+
+    def test_mixed_requests_alternate_and_each_kind_keeps_its_order(self):
+        queue = InferenceQueue(max_waiters=4, wait_seconds=2)
+        order = []
+
+        def execute(kind, number):
+            with queue.slot(kind=kind):
+                order.append((kind, number))
+
+        arrivals = [("tts", 1), ("tts", 2), ("asr", 1), ("asr", 2)]
+        with ThreadPoolExecutor(max_workers=len(arrivals)) as workers:
+            with queue.slot(kind="tts"):
+                pending = []
+                for index, request in enumerate(arrivals, 1):
+                    pending.append(workers.submit(execute, *request))
+                    self._wait_until_queued(queue, index)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, [("asr", 1), ("tts", 1), ("asr", 2), ("tts", 2)])
+
+    def test_foreground_passes_older_batch_job_up_to_its_burst_limit(self):
+        queue = InferenceQueue(max_waiters=3, wait_seconds=2, job_wait_seconds=3, foreground_burst=2)
+        order = []
+
+        def execute(label, kind, background=False):
+            with queue.slot(kind=kind, background=background):
+                order.append(label)
+
+        arrivals = [("job", "asr", True), ("tts", "tts"), ("asr1", "asr"), ("asr2", "asr")]
+        with ThreadPoolExecutor(max_workers=len(arrivals)) as workers:
+            with queue.slot(kind="tts"):
+                pending = []
+                for index, request in enumerate(arrivals, 1):
+                    pending.append(workers.submit(execute, *request))
+                    self._wait_until_queued(queue, index)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, ["asr1", "tts", "job", "asr2"])
+
+    def test_short_asr_can_finish_twice_before_tts_with_time_to_spare(self):
+        queue = InferenceQueue(max_waiters=4, wait_seconds=2, short_asr_burst=2)
+        order = []
+
+        def execute(label, kind, short_asr):
+            with queue.slot(kind=kind, short_asr=short_asr):
+                order.append(label)
+
+        requests = [("tts", "tts", False), ("asr1", "asr", True),
+                    ("asr2", "asr", True), ("asr3", "asr", True)]
+        with ThreadPoolExecutor(max_workers=len(requests)) as workers:
+            with queue.slot(kind="tts"):
+                pending = []
+                for index, request in enumerate(requests, 1):
+                    pending.append(workers.submit(execute, *request))
+                    self._wait_until_queued(queue, index)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, ["asr1", "asr2", "tts", "asr3"])
+
+    def test_short_asr_yields_to_tts_near_its_wait_deadline(self):
+        queue = InferenceQueue(max_waiters=2, wait_seconds=2, short_asr_burst=2)
+        order = []
+
+        def execute_tts():
+            with queue.slot(kind="tts", deadline=monotonic() + 0.4):
+                order.append("tts")
+
+        def execute_asr():
+            with queue.slot(kind="asr", short_asr=True):
+                order.append("asr")
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            with queue.slot(kind="tts"):
+                tts = workers.submit(execute_tts)
+                self._wait_until_queued(queue, 1)
+                asr = workers.submit(execute_asr)
+                self._wait_until_queued(queue, 2)
+            tts.result(timeout=3)
+            asr.result(timeout=3)
+        self.assertEqual(order, ["tts", "asr"])

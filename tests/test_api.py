@@ -1,21 +1,223 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import anyio
 import torch
 from fastapi.testclient import TestClient
 
 from app import request_limits
 from app.api import asr_routes, tts_routes
 from app.asr import service as asr
+from app.asr.jobs import ASRJobs
+from app.inference import inference_slot
 from app.main import app
 from app.tts import service as tts
-from app.worker import WorkerHealth, WorkerTimeout, WorkerUnavailable
+from app.worker import InferenceWorker, WorkerHealth, WorkerTimeout, WorkerUnavailable
 
 
 class ASRTests(TestCase):
+    def test_decoding_allows_another_request_to_use_the_inference_slot(self):
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready")
+        model.call.return_value = {"text": "转写", "sentences": []}
+        decoding, resume = Event(), Event()
+
+        def decode(*args, **kwargs):
+            decoding.set()
+            if not resume.wait(3):
+                raise RuntimeError("GPU slot was blocked by the decoder")
+            return SimpleNamespace(stdout=b"\x01\x00")
+
+        with (
+            patch("app.main.worker", model), patch.object(asr_routes, "worker", model),
+            patch.object(asr_routes.subprocess, "run", side_effect=decode), TestClient(app) as client,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            future = executor.submit(client.post, "/api/v1/asr/recognize", files={"file": ("sample.wav", b"test")})
+            try:
+                self.assertTrue(decoding.wait(2))
+                with inference_slot():
+                    model.call.assert_not_called()
+            finally:
+                resume.set()
+            self.assertEqual(future.result(3).status_code, 200)
+
+    def test_async_job_admission_polling_and_failure(self):
+        jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=900)
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready")
+        running, resume = Event(), Event()
+
+        def infer(*args, **kwargs):
+            running.set()
+            if not resume.wait(4):
+                raise RuntimeError("Job was not released")
+            return {"text": "转写", "sentences": []}
+
+        def poll(client, url):
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                response = client.get(url)
+                self.assertEqual(response.status_code, 200)
+                snapshot = response.json()
+                if snapshot["status"] in ("succeeded", "failed"):
+                    return snapshot
+                sleep(0.01)
+            self.fail("ASR job did not finish")
+
+        model.call.side_effect = infer
+        files = {"file": ("test.wav", b"test")}
+        with (
+            patch("app.main.worker", model), patch("app.main.asr_jobs", jobs),
+            patch.multiple(asr_routes, worker=model, asr_jobs=jobs),
+            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=b"\x01\x00")) as decode,
+            TestClient(app) as client,
+        ):
+            accepted = client.post("/api/v1/asr/jobs", files=files)
+            self.assertEqual(accepted.status_code, 202)
+            url = accepted.headers["location"]
+            try:
+                self.assertTrue(running.wait(2))
+                self.assertEqual(client.get(url).json()["status"], "running")
+                self.assertEqual(client.delete(url).status_code, 409)
+                self.assertEqual(client.post("/api/v1/asr/jobs", files=files).status_code, 503)
+            finally:
+                resume.set()
+            self.assertEqual(poll(client, url)["result"]["text"], "转写")
+
+            decode.side_effect = CalledProcessError(1, "ffmpeg")
+            rejected_audio = client.post("/api/v1/asr/jobs", files=files)
+            self.assertEqual(rejected_audio.status_code, 202)
+            failed = poll(client, rejected_audio.headers["location"])
+            self.assertEqual((failed["status"], failed["error"]["status_code"]), ("failed", 400))
+            self.assertEqual(client.get(url).status_code, 404)
+            with patch.object(request_limits, "MAX_UPLOAD_BODY_BYTES", 200):
+                self.assertEqual(client.post("/api/v1/asr/jobs", files={"file": ("test.wav", bytes(500))}).status_code, 413)
+
+    def test_accepted_job_waits_for_recovery_after_previous_job_times_out(self):
+        runtime = InferenceWorker(startup_seconds=1, execution_seconds=1)
+        runtime._health = WorkerHealth(state="ready")
+        jobs = ASRJobs(max_pending=2, max_results=2, result_ttl=60, wait_seconds=3)
+        started, trigger_timeout, waiting_for_recovery = Event(), Event(), Event()
+        wait_for_model = runtime.wait_until_ready
+
+        def wait_until_ready(deadline, *, stop=None):
+            if runtime.health().state == "recovering":
+                waiting_for_recovery.set()
+            return wait_for_model(deadline, stop=stop)
+
+        def infer(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                self.assertTrue(trigger_timeout.wait(5))
+                runtime._health = WorkerHealth(state="recovering")
+                raise WorkerTimeout()
+            return {"text": "恢复后转写", "sentences": []}
+
+        files = {"file": ("sample.wav", b"sample")}
+        with (
+            patch("app.main.worker", runtime), patch("app.main.asr_jobs", jobs), patch.object(runtime, "start"),
+            patch.object(runtime, "wait_until_ready", side_effect=wait_until_ready),
+            patch.object(runtime, "call", side_effect=infer) as call,
+            patch.multiple(asr_routes, worker=runtime, asr_jobs=jobs),
+            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=bytes(2))),
+            TestClient(app) as client,
+        ):
+            first = client.post("/api/v1/asr/jobs", files=files)
+            self.assertEqual(first.status_code, 202)
+            self.assertTrue(started.wait(2))
+            second = client.post("/api/v1/asr/jobs", files=files)
+            self.assertEqual(second.status_code, 202)
+            trigger_timeout.set()
+            self.assertTrue(waiting_for_recovery.wait(2))
+            self.assertEqual(client.get(first.headers["location"]).json()["error"]["status_code"], 504)
+            self.assertEqual(client.get(second.headers["location"]).json()["status"], "running")
+            self.assertEqual(call.call_count, 1)
+
+            runtime._health = WorkerHealth(state="ready")
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                snapshot = client.get(second.headers["location"]).json()
+                if snapshot["status"] == "succeeded":
+                    self.assertEqual(snapshot["result"]["text"], "恢复后转写")
+                    break
+                sleep(0.01)
+            else:
+                self.fail("The queued job did not resume after recovery")
+            self.assertEqual(call.call_count, 2)
+
+    def test_cancel_while_queued_releases_capacity_and_keeps_the_status(self):
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready")
+        jobs = ASRJobs(max_pending=2, max_results=3, result_ttl=60)
+        started, finish = Event(), Event()
+
+        def infer(*args, **kwargs):
+            started.set()
+            self.assertTrue(finish.wait(3))
+            return {"text": "转写", "sentences": []}
+
+        model.call.side_effect = infer
+        with (
+            patch("app.main.worker", model), patch("app.main.asr_jobs", jobs),
+            patch.multiple(asr_routes, worker=model, asr_jobs=jobs),
+            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=bytes(2))),
+            TestClient(app) as client,
+        ):
+            files = {"file": ("sample.wav", b"sample")}
+            try:
+                self.assertEqual(client.post("/api/v1/asr/jobs", files=files).status_code, 202)
+                self.assertTrue(started.wait(2))
+                queued = client.post("/api/v1/asr/jobs", files=files)
+                self.assertEqual(queued.status_code, 202)
+                url = queued.headers["location"]
+                directory = Path(jobs._jobs[queued.json()["job_id"]].directory.name)
+                self.assertTrue(directory.exists())
+                self.assertEqual(client.delete(url).json()["status"], "canceled")
+                self.assertEqual(client.delete(url).json()["status"], "canceled")
+                self.assertEqual(client.get(url).json()["status"], "canceled")
+                self.assertFalse(directory.exists())
+                self.assertEqual(client.post("/api/v1/asr/jobs", files=files).status_code, 202)
+            finally:
+                finish.set()
+
+    def test_queued_deadline_expires_and_cleans_audio_during_active_inference(self):
+        jobs = ASRJobs(max_pending=2, max_results=3, result_ttl=60, wait_seconds=0.5)
+        started, finish = Event(), Event()
+
+        def run(job):
+            job.begin_inference()
+            started.set()
+            self.assertTrue(finish.wait(3))
+            return {"text": "转写"}
+
+        jobs.start()
+        try:
+            jobs.submit(TemporaryDirectory(), run)
+            self.assertTrue(started.wait(2))
+            audio = TemporaryDirectory()
+            identifier = jobs.submit(audio, run)
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                snapshot = jobs.get(identifier)
+                if snapshot["status"] == "failed":
+                    self.assertEqual(snapshot["error"]["status_code"], 408)
+                    self.assertFalse(Path(audio.name).exists())
+                    break
+                sleep(0.01)
+            else:
+                self.fail("The queued job survived its submission deadline")
+        finally:
+            finish.set()
+            jobs.close()
+
     def test_mode_and_timestamp_arguments(self):
         with TemporaryDirectory() as directory:
             with (
@@ -184,13 +386,117 @@ class TTSTests(TestCase):
             TestClient(app) as client,
         ):
             headers = {"content-type": "application/json"}
-            for route in ("/api/v1/tts/synthesize", "/api/v1/tts/synthesize/audio"):
+            for route in ("/api/v1/tts/synthesize", "/api/v1/tts/synthesize/audio", "/api/v1/tts/synthesize/stream"):
                 known_length = client.post(route, headers=headers, content=b"x" * 80)
                 chunked = client.post(route, headers=headers, content=iter((b"x" * 40, b"x" * 40)))
                 self.assertEqual(known_length.status_code, 413)
                 self.assertEqual(chunked.status_code, 413)
                 self.assertIn("x-request-id", chunked.headers)
         model.call.assert_not_called()
+
+    def test_stream_format_and_errors_before_response_start(self):
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+        model = Mock()
+        model.tts_retry_after.return_value = 0
+        model.stream.return_value = ((24000, pcm) for pcm in (b"\x01\x00", b"\x02\x00"))
+        route = "/api/v1/tts/synthesize/stream"
+        with (
+            patch("app.main.worker", model), patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, worker=model),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+            TestClient(app) as client,
+        ):
+            documented = client.get("/openapi.json").json()["paths"][route]["post"]["responses"]["200"]
+            self.assertIn("application/octet-stream", documented["content"])
+            response = client.post(route, json={"text": "你好"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["x-audio-format"], "s16le")
+            self.assertEqual(response.headers["x-audio-sample-rate"], "24000")
+            self.assertEqual(response.content, b"\x01\x00\x02\x00")
+            self.assertEqual(client.post(route, json={"text": "你好", "speed": 1.1}).status_code, 400)
+            model.stream.side_effect = WorkerTimeout
+            self.assertEqual(client.post(route, json={"text": "你好"}).status_code, 504)
+
+    def test_stream_closes_its_iterator_when_the_client_disconnects(self):
+        released = Event()
+
+        def chunks():
+            with inference_slot():
+                try:
+                    while True:
+                        yield 24000, b"\x01\x00"
+                finally:
+                    released.set()
+
+        async def exchange():
+            first = anyio.Event()
+
+            async def receive():
+                await first.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    first.set()
+                    await anyio.sleep_forever()
+
+            with anyio.fail_after(2):
+                await tts_routes.PCMResponse(chunks())({"type": "http"}, receive, send)
+
+        anyio.run(exchange)
+        self.assertTrue(released.is_set())
+
+    def test_slow_stream_delivery_does_not_trigger_worker_recovery(self):
+        runtime = InferenceWorker(startup_seconds=1, execution_seconds=0.3)
+        runtime._health = WorkerHealth(state="ready")
+        connection = Mock()
+        connection.recv.side_effect = [
+            ("chunk", (24000, b"\x01\x00"), "ready"),
+            ("chunk", (24000, b"\x02\x00"), "ready"),
+            ("ok", None, "ready"),
+        ]
+        runtime._connection = connection
+        received = []
+
+        async def exchange():
+            async def send(message):
+                if message["type"] == "http.response.body" and message.get("body"):
+                    if not received:
+                        await anyio.sleep(0.4)
+                        self.assertEqual(connection.recv.call_count, 3)
+                    received.append(message["body"])
+
+            with anyio.fail_after(2):
+                await tts_routes.PCMResponse(runtime.stream())({"type": "http"}, anyio.sleep_forever, send)
+
+        with patch.object(runtime, "_schedule_recovery") as recovery:
+            anyio.run(exchange)
+            recovery.assert_not_called()
+        self.assertEqual(received, [b"\x01\x00", b"\x02\x00"])
+        self.assertEqual(runtime.health().state, "ready")
+        self.assertEqual(runtime._tts_timeouts, 0)
+
+    def test_stream_write_timeout_closes_only_the_client_stream(self):
+        drained = Event()
+
+        def chunks():
+            yield 24000, b"\x01\x00"
+            yield 24000, b"\x02\x00"
+            drained.set()
+
+        async def exchange():
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    await anyio.sleep_forever()
+
+            with anyio.fail_after(2):
+                await tts_routes.PCMResponse(chunks())({"type": "http"}, anyio.sleep_forever, send)
+
+        with (
+            patch.object(tts_routes, "STREAM_WRITE_SECONDS", 0.1),
+            self.assertRaisesRegex(tts_routes.StreamDeliveryError, "client_timeout"),
+        ):
+            anyio.run(exchange)
+        self.assertTrue(drained.is_set())
 
     def test_metadata_omits_wav_encoding(self):
         service = object.__new__(tts.TTSService)
