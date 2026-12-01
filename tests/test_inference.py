@@ -1,0 +1,64 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
+from unittest import TestCase
+
+from fastapi import HTTPException
+
+from app.inference import InferenceQueue
+
+
+class InferenceQueueTests(TestCase):
+    def _wait_until_queued(self, queue, count):
+        deadline = monotonic() + 1
+        while monotonic() < deadline:
+            with queue._ready:
+                if len(queue._waiting) == count:
+                    return
+            sleep(0.005)
+        self.fail(f"Expected {count} queued requests")
+
+    def test_queue_is_bounded_and_fifo(self):
+        queue = InferenceQueue(max_waiters=2, wait_seconds=3)
+        processed = []
+        release_first = Event()
+
+        def execute(request_id):
+            with queue.slot():
+                processed.append(request_id)
+                if request_id == 1:
+                    self.assertTrue(release_first.wait(2))
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            try:
+                with queue.slot():
+                    first = workers.submit(execute, 1)
+                    self._wait_until_queued(queue, 1)
+                    second = workers.submit(execute, 2)
+                    self._wait_until_queued(queue, 2)
+                    with self.assertRaises(HTTPException) as busy:
+                        with queue.slot():
+                            self.fail("Queue limit was bypassed")
+                    self.assertEqual(busy.exception.status_code, 503)
+                    self.assertEqual(busy.exception.headers, {"Retry-After": "1"})
+                self.assertEqual(second.done(), False)
+            finally:
+                release_first.set()
+            first.result(timeout=3)
+            second.result(timeout=3)
+        self.assertEqual(processed, [1, 2])
+
+    def test_expired_waiter_is_removed(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=0.05)
+
+        def acquire():
+            with queue.slot():
+                self.fail("Waiter entered while inference was active")
+
+        with queue.slot(), ThreadPoolExecutor(max_workers=1) as workers:
+            with self.assertRaises(HTTPException) as busy:
+                workers.submit(acquire).result(timeout=2)
+            self.assertEqual(busy.exception.status_code, 503)
+            self.assertEqual(len(queue._waiting), 0)
+        with queue.slot():
+            self.assertTrue(queue._active)

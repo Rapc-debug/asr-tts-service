@@ -1,14 +1,18 @@
 services:
   asr-service:
     build: .
-    container_name: asr
     ports:
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${ASR_HOST_PORT:-8081}:8081"
     volumes:
       - ./models:/app/models:ro
       - ./audio:/app/audio:ro
     environment:
       ASR_DEVICE: "cuda:0"
+      ASR_ENABLE_DIARIZATION: "${ASR_ENABLE_DIARIZATION:-0}"
+      INFERENCE_STARTUP_SECONDS: "${INFERENCE_STARTUP_SECONDS:-180}"
+      INFERENCE_EXECUTION_SECONDS: "${INFERENCE_EXECUTION_SECONDS:-120}"
+      INFERENCE_RECOVERY_ATTEMPTS: "${INFERENCE_RECOVERY_ATTEMPTS:-3}"
+      INFERENCE_RECOVERY_BACKOFF_SECONDS: "${INFERENCE_RECOVERY_BACKOFF_SECONDS:-2}"
     deploy:
       resources:
         reservations:

@@ -21,7 +21,7 @@ RUN python3.10 -m pip install --index-url https://download.pytorch.org/whl/cu118
 COPY app/ app/
 
 EXPOSE 8081
-HEALTHCHECK --interval=15s --timeout=3s --start-period=120s \
+HEALTHCHECK --interval=15s --timeout=3s --start-period=195s \
     CMD curl --fail --silent http://127.0.0.1:8081/health || exit 1
 
-CMD ["python3.10", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8081", "--workers", "1"]
+CMD ["python3.10", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8081", "--workers", "1", "--no-access-log"]

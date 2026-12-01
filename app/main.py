@@ -1,25 +1,36 @@
 """
 ASR Service - FastAPI Application
-Single GPU, Single Process - Simplified Version
+HTTP API for a supervised single-GPU model process
 """
 
 from contextlib import asynccontextmanager
 
-import torch
-
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api.asr_routes import ASRUploadLimit, router as asr_router
+from app.api.asr_routes import router as asr_router
 from app.api.tts_routes import router as tts_router
-from app.asr.service import get_asr_service
+from app.request_limits import RequestBodyLimit
+from app.telemetry import RequestTelemetry
+from app.tts.service import COSYVOICE_AVAILABLE, TTS_PRELOAD
+from app.worker import ModelFailure, WorkerTimeout, WorkerUnavailable, worker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # ASR is required. TTS is loaded on its first request.
-    get_asr_service()
-    yield
+    try:
+        await run_in_threadpool(worker.start)
+        if TTS_PRELOAD and COSYVOICE_AVAILABLE:
+            try:
+                await run_in_threadpool(worker.call, "warmup")
+            except (ModelFailure, WorkerTimeout, WorkerUnavailable):
+                # Optional warmup failures do not abort API startup.
+                pass
+        yield
+    finally:
+        await run_in_threadpool(worker.close)
 
 app = FastAPI(
     title="ASR-TTS Service",
@@ -28,7 +39,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(ASRUploadLimit)
+app.add_middleware(RequestBodyLimit)
 
 # CORS 配置
 app.add_middleware(
@@ -37,7 +48,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
+app.add_middleware(RequestTelemetry)
 
 # 注册路由
 app.include_router(asr_router)
@@ -53,7 +66,22 @@ def root():
 @app.get("/health")
 def health():
     """健康检查"""
-    return {
-        "status": "ok",
-        "cuda_available": torch.cuda.is_available(),
-    }
+    model = worker.health()
+    ready = model.state == "ready"
+    return JSONResponse(
+        {"status": "ok" if ready else "unavailable",
+         "cuda_available": model.cuda_available, "worker_status": model.state,
+         "recovery_attempt": model.recovery_attempt},
+        status_code=200 if ready else 503,
+    )
+
+
+@app.get("/live")
+def liveness():
+    """Keep the process live during bounded recovery, then request a restart."""
+    model = worker.health()
+    live = model.state in ("starting", "ready", "recovering")
+    return JSONResponse(
+        {"status": "alive" if live else "restart_required", "worker_status": model.state},
+        status_code=200 if live else 503,
+    )

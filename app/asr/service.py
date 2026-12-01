@@ -31,19 +31,27 @@ SPK_MODEL_PATH = os.getenv(
 
 # 默认使用 CPU 或 CUDA
 DEFAULT_DEVICE = os.getenv("ASR_DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
+DIARIZATION_ENABLED = os.getenv("ASR_ENABLE_DIARIZATION", "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 
 class ASRService:
     """单 GPU 单进程 ASR 服务"""
 
-    def __init__(self, device: str = DEFAULT_DEVICE):
+    def __init__(self, device: str = DEFAULT_DEVICE, *, diarization: bool = DIARIZATION_ENABLED):
         self.device = device
+        self.diarization = diarization
         self.model = None
         self._load_model()
 
     def _load_model(self):
         """加载 FunASR 模型"""
-        for path in (ASR_MODEL_PATH, VAD_MODEL_PATH, PUNC_MODEL_PATH, SPK_MODEL_PATH):
+        spk_model = SPK_MODEL_PATH if self.diarization else None
+        paths = [ASR_MODEL_PATH, VAD_MODEL_PATH, PUNC_MODEL_PATH]
+        if spk_model is not None:
+            paths.append(spk_model)
+        for path in paths:
             if not Path(path).is_dir():
                 raise FileNotFoundError(f"ASR 模型目录不存在: {path}")
         print(f"[ASR] 正在加载模型到 {self.device}...", flush=True)
@@ -51,27 +59,46 @@ class ASRService:
             model=ASR_MODEL_PATH,
             vad_model=VAD_MODEL_PATH,
             punc_model=PUNC_MODEL_PATH,
-            spk_model=SPK_MODEL_PATH,
+            spk_model=spk_model,
             device=self.device,
             disable_update=True,
+            disable_pbar=True,
         )
         print("[ASR] 模型加载完成.", flush=True)
 
-    def recognize(self, audio_path: str | np.ndarray) -> Dict[str, Any]:
+    def recognize(self, audio_path: str | np.ndarray, *, speaker_count: int | None = None) -> Dict[str, Any]:
         """
         识别音频文件
 
         Args:
             audio_path: 音频文件路径或 16 kHz 单声道采样
+            speaker_count: 已知说话人数，省略时由模型估计
 
         Returns:
             dict: 包含识别结果的字典
         """
         if self.model is None:
             raise RuntimeError("ASR model not loaded")
+        if speaker_count is not None and (not self.diarization or not 1 <= speaker_count <= 15):
+            raise ValueError("speaker_count requires diarization and must be between 1 and 15")
 
-        res = self.model.generate(input=audio_path, batch_size_s=300)
-        return self._parse_result(res)
+        res = self.model.generate(
+            input=audio_path,
+            batch_size_s=300,
+            output_timestamp=True,
+            sentence_timestamp=True,
+            preset_spk_num=speaker_count,
+        )
+        result = self._parse_result(res)
+        if speaker_count is not None:
+            labels = {sentence["spk"] for sentence in result["sentences"] if "spk" in sentence}
+            observed = len(labels)
+            result["diarization"] = {
+                "requested_speakers": speaker_count,
+                "observed_speakers": observed,
+                "status": "matched" if observed == speaker_count else "count_mismatch",
+            }
+        return result
 
     def _parse_result(self, res: Any) -> Dict[str, Any]:
         """解析 FunASR 返回结果"""
@@ -87,11 +114,14 @@ class ASRService:
             txt = s.get("text", "")
             if txt:
                 text_parts.append(txt)
-            cleaned_sentences.append({
+            sentence = {
                 "text": txt,
                 "start": s.get("start", 0),
                 "end": s.get("end", 0),
-            })
+            }
+            if "spk" in s:
+                sentence["spk"] = s["spk"]
+            cleaned_sentences.append(sentence)
 
         full_text = "".join(text_parts) or item.get("text") or ""
 
