@@ -1,20 +1,22 @@
-"""
-TTS API Routes
-"""
+"""TTS endpoints."""
 
-import io
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+import logging
+import math
+
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-from app.tts.service import get_tts_service, COSYVOICE_AVAILABLE
+from app.inference import inference_slot
+from app.tts.service import COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, get_tts_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/tts", tags=["TTS"])
+MAX_TEXT_LENGTH = 1000
 
 
 class TTSRequest(BaseModel):
     text: str
-    speaker: str = "中文女"
+    speaker: str | None = None
     speed: float = 1.0
 
 
@@ -26,106 +28,60 @@ class TTSResponse(BaseModel):
     speed: float
 
 
-@router.post("/synthesize")
-async def synthesize_speech(request: TTSRequest):
-    """
-    文本转语音合成
-
-    Args:
-        text: 要合成的文本
-        speaker: 说话人 (中文女/中文男/日语女/韩语女)
-        speed: 语速 (0.5-2.0)
-    """
-    if not COSYVOICE_AVAILABLE:
-        raise HTTPException(
-            status_code=503,
-            detail="CosyVoice 未安装，请先安装"
-        )
-
-    if not request.text:
-        raise HTTPException(status_code=400, detail="文本不能为空")
-
-    if request.speed < 0.5 or request.speed > 2.0:
-        raise HTTPException(
-            status_code=400,
-            detail="语速必须在 0.5 到 2.0 之间"
-        )
-
+def _get_service():
     try:
-        service = get_tts_service()
-        result = service.synthesize(
-            text=request.text,
-            speaker=request.speaker,
-            speed=request.speed
-        )
+        return get_tts_service()
+    except Exception as exc:
+        logger.exception("TTS initialization failed")
+        raise HTTPException(status_code=503, detail="TTS 模型或音色配置未就绪") from exc
 
-        return TTSResponse(
-            success=True,
-            message="语音合成完成",
-            text=result["text"],
-            speaker=result["speaker"],
-            speed=result["speed"]
-        )
 
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"语音合成失败: {str(e)}"
-        )
+def _synthesize(request: TTSRequest) -> dict:
+    if not COSYVOICE_AVAILABLE:
+        raise HTTPException(status_code=503, detail="CosyVoice2 依赖未安装")
+
+    text = request.text.strip()
+    if not text or len(text) > MAX_TEXT_LENGTH:
+        raise HTTPException(status_code=400, detail=f"文本长度须为 1 到 {MAX_TEXT_LENGTH} 字符")
+    if not math.isfinite(request.speed) or not 0.5 <= request.speed <= 2.0:
+        raise HTTPException(status_code=400, detail="语速必须在 0.5 到 2.0 之间")
+
+    with inference_slot():
+        service = _get_service()
+        if not service.speakers:
+            raise HTTPException(status_code=503, detail="尚未配置可用音色")
+        default = DEFAULT_SPEAKER if DEFAULT_SPEAKER in service.speakers else next(iter(service.speakers))
+        speaker = default if request.speaker is None else request.speaker
+        if speaker not in service.speakers:
+            raise HTTPException(status_code=400, detail="音色不可用，请查看 /api/v1/tts/speakers")
+        try:
+            return service.synthesize(text, speaker, request.speed)
+        except Exception as exc:
+            logger.exception("TTS inference failed")
+            raise HTTPException(status_code=500, detail="语音合成失败") from exc
+
+
+@router.post("/synthesize", response_model=TTSResponse)
+def synthesize_speech(request: TTSRequest):
+    result = _synthesize(request)
+    return TTSResponse(
+        success=True, message="语音合成完成",
+        text=result["text"], speaker=result["speaker"], speed=result["speed"],
+    )
 
 
 @router.post("/synthesize/audio")
-async def synthesize_audio(request: TTSRequest):
-    """
-    文本转语音，返回音频文件
-
-    Args:
-        text: 要合成的文本
-        speaker: 说话人
-        speed: 语速
-    """
-    if not COSYVOICE_AVAILABLE:
-        raise HTTPException(
-            status_code=503,
-            detail="CosyVoice 未安装"
-        )
-
-    if not request.text:
-        raise HTTPException(status_code=400, detail="文本不能为空")
-
-    try:
-        service = get_tts_service()
-        result = service.synthesize(
-            text=request.text,
-            speaker=request.speaker,
-            speed=request.speed
-        )
-
-        audio_buffer = io.BytesIO(result["audio"])
-        audio_buffer.seek(0)
-
-        return StreamingResponse(
-            audio_buffer,
-            media_type="audio/wav",
-            headers={
-                "Content-Disposition": f"attachment; filename=tts_output.wav"
-            }
-        )
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"语音合成失败: {str(e)}"
-        )
+def synthesize_audio(request: TTSRequest):
+    result = _synthesize(request)
+    return Response(
+        result["audio"], media_type="audio/wav",
+        headers={"Content-Disposition": "attachment; filename=tts_output.wav"},
+    )
 
 
 @router.get("/speakers")
-async def list_speakers():
-    """获取可用说话人列表"""
-    speakers = [
-        {"id": "中文女", "name": "中文女声", "language": "中文"},
-        {"id": "中文男", "name": "中文男声", "language": "中文"},
-        {"id": "日语女", "name": "日语女声", "language": "日语"},
-        {"id": "韩语女", "name": "韩语女声", "language": "韩语"},
-    ]
-    return {"speakers": speakers}
+def list_speakers():
+    if not COSYVOICE_AVAILABLE:
+        return {"speakers": []}
+    with inference_slot():
+        return {"speakers": list(_get_service().speakers.values())}

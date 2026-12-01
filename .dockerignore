@@ -1,0 +1,12 @@
+.git
+.agents
+.codex
+.env
+CosyVoice
+audio
+models
+venv
+.venv
+tmp
+**/__pycache__
+**/*.pyc

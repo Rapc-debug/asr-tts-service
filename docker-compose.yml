@@ -2,13 +2,13 @@ services:
   asr-service:
     build: .
     container_name: asr
-    network_mode: host
+    ports:
+      - "127.0.0.1:8081:8081"
     volumes:
-      - ./models:/app/models
-      - ./audio:/app/audio
+      - ./models:/app/models:ro
+      - ./audio:/app/audio:ro
     environment:
-      - MODEL_CACHE_DIR=/app/models
-      - CUDA_VISIBLE_DEVICES=0
+      ASR_DEVICE: "cuda:0"
     deploy:
       resources:
         reservations:
@@ -16,4 +16,3 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    restart: unless-stopped

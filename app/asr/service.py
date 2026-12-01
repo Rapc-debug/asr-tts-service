@@ -4,30 +4,33 @@ Based on FunASR Paraformer-large-vad-punc model
 """
 
 import os
-from typing import Optional, Dict, Any, List
+from pathlib import Path
+from typing import Optional, Dict, Any
 
+import numpy as np
+import torch
 from funasr import AutoModel
 
-# 模型路径配置（与原始参考代码一致）
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 ASR_MODEL_PATH = os.getenv(
     "ASR_MODEL_PATH",
-    "/app/models/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+    str(MODELS_DIR / "speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch"),
 )
 VAD_MODEL_PATH = os.getenv(
     "VAD_MODEL_PATH",
-    "/app/models/speech_fsmn_vad_zh-cn-16k-common-pytorch",
+    str(MODELS_DIR / "speech_fsmn_vad_zh-cn-16k-common-pytorch"),
 )
 PUNC_MODEL_PATH = os.getenv(
     "PUNC_MODEL_PATH",
-    "/app/models/punc_ct-transformer_cn-en-common-vocab471067-large",
+    str(MODELS_DIR / "punc_ct-transformer_cn-en-common-vocab471067-large"),
 )
 SPK_MODEL_PATH = os.getenv(
     "SPK_MODEL_PATH",
-    "/app/models/speech_campplus_sv_zh-cn_16k-common",
+    str(MODELS_DIR / "speech_campplus_sv_zh-cn_16k-common"),
 )
 
 # 默认使用 CPU 或 CUDA
-DEFAULT_DEVICE = os.getenv("ASR_DEVICE", "cuda:0")
+DEFAULT_DEVICE = os.getenv("ASR_DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
 
 
 class ASRService:
@@ -40,6 +43,9 @@ class ASRService:
 
     def _load_model(self):
         """加载 FunASR 模型"""
+        for path in (ASR_MODEL_PATH, VAD_MODEL_PATH, PUNC_MODEL_PATH, SPK_MODEL_PATH):
+            if not Path(path).is_dir():
+                raise FileNotFoundError(f"ASR 模型目录不存在: {path}")
         print(f"[ASR] 正在加载模型到 {self.device}...", flush=True)
         self.model = AutoModel(
             model=ASR_MODEL_PATH,
@@ -51,12 +57,12 @@ class ASRService:
         )
         print("[ASR] 模型加载完成.", flush=True)
 
-    def recognize(self, audio_path: str) -> Dict[str, Any]:
+    def recognize(self, audio_path: str | np.ndarray) -> Dict[str, Any]:
         """
         识别音频文件
 
         Args:
-            audio_path: 音频文件路径
+            audio_path: 音频文件路径或 16 kHz 单声道采样
 
         Returns:
             dict: 包含识别结果的字典
@@ -69,22 +75,15 @@ class ASRService:
 
     def _parse_result(self, res: Any) -> Dict[str, Any]:
         """解析 FunASR 返回结果"""
-        if res is None:
+        item = res[0] if isinstance(res, list) and res else res
+        if not isinstance(item, dict):
             return {"text": "", "sentences": []}
 
-        sentence_info = []
         text_parts = []
-
-        # 提取 sentence_info
-        if isinstance(res, dict):
-            sentence_info = res.get("sentence_info") or []
-        elif isinstance(res, list) and len(res) > 0:
-            if isinstance(res[0], dict):
-                sentence_info = res[0].get("sentence_info") or []
 
         # 合并文本，并清理不需要的字段
         cleaned_sentences = []
-        for s in sentence_info:
+        for s in item.get("sentence_info") or []:
             txt = s.get("text", "")
             if txt:
                 text_parts.append(txt)
@@ -94,7 +93,7 @@ class ASRService:
                 "end": s.get("end", 0),
             })
 
-        full_text = "".join(text_parts)
+        full_text = "".join(text_parts) or item.get("text") or ""
 
         return {
             "text": full_text,

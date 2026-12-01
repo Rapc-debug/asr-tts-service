@@ -1,7 +1,6 @@
-测试测试
 # ASR-TTS Service
 
-基于 FunASR 的语音识别 + CosyVoice2 语音合成服务，使用 Docker + CUDA 部署。
+基于 FunASR 的语音识别与 CosyVoice2 语音合成服务。ASR 可通过 Docker Compose 部署，ASR 和 TTS 可在已配置推理依赖的 Python 环境中运行。
 
 ## 功能特性
 
@@ -12,53 +11,38 @@
 
 ### TTS 语音合成
 - **模型**: CosyVoice2-0.5B
-- **说话人**: 中文女、中文男、日语女、韩语女
-- **文本规范化**: ttsfrd
+- **说话人**: 通过参考音频和对应文本注册。接口返回当前可用音色。
 
 ## 快速开始
 
-### 1. 下载模型
+### 1. 准备模型
+
+将 ModelScope 模型下载到项目根目录的 `models/<模型名>`，其中模型名是下列 ID 中斜杠后的部分。
+
+| 用途 | ModelScope ID |
+|------|---------------|
+| 识别 | `iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch` |
+| 语音活动检测 | `iic/speech_fsmn_vad_zh-cn-16k-common-pytorch` |
+| 标点 | `iic/punc_ct-transformer_cn-en-common-vocab471067-large` |
+| 说话人分段 | `iic/speech_campplus_sv_zh-cn_16k-common` |
+| 语音合成 | `iic/CosyVoice2-0.5B` |
+
+可用 `modelscope download --model <模型ID> --local_dir models/<模型名>` 指定目标目录。
+
+### 2. 启动
+
+有 NVIDIA GPU 容器运行环境时，从项目根目录构建并启动 **ASR 镜像**。容器默认在本机端口 8081 提供服务，等待健康检查通过后即可上传音频。
 
 ```bash
-# 进入容器
-docker exec -it asr /bin/bash
-
-# 下载 ASR 模型
-python -c "
-from modelscope import snapshot_download
-snapshot_download('damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch', cache_dir='./models')
-snapshot_download('damo/speech_fsmn_vad_zh-cn-16k-common-pytorch', cache_dir='./models')
-snapshot_download('damo/punc_ct-transformer_cn-en-common-vocab471067-large', cache_dir='./models')
-snapshot_download('damo/speech_campplus_sv_zh-cn-16k-common', cache_dir='./models')
-"
-
-# 下载 TTS 模型
-python -c "
-from modelscope import snapshot_download
-snapshot_download('iic/CosyVoice2-0.5B', cache_dir='./models')
-snapshot_download('iic/CosyVoice-ttsfrd', cache_dir='./models')
-"
+docker compose up --build --wait
+curl http://127.0.0.1:8081/health
 ```
 
-### 2. 构建和启动
+已配置本项目 Windows 虚拟环境时，从 PowerShell 运行同一个 API。使用同时装有 FunASR 与 CosyVoice2 的 `venv/tts` 环境。
 
-```bash
-# 构建镜像
-docker build -t asr-tts-service .
-
-# 启动容器
-docker run -d \
-  --gpus all \
-  --name asr \
-  --network host \
-  -v $(pwd)/models:/app/models \
-  -v $(pwd)/audio:/app/audio \
-  -v $(pwd)/app:/app/app \
-  -e CUDA_VISIBLE_DEVICES=0 \
-  asr-tts-service tail -f /dev/null
-
-# 启动服务
-docker exec -it asr bash -c "cd /app && uvicorn app.main:app --host 0.0.0.0 --port 8081"
+```powershell
+. .\venv\set-local-env.ps1
+.\venv\tts\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8081 --workers 1
 ```
 
 ### 3. 测试
@@ -96,7 +80,9 @@ curl -X POST http://localhost:8081/api/v1/tts/synthesize/audio \
 **请求**: `multipart/form-data`
 - `file`: 音频文件
 
-**支持格式**: wav, mp3, pcm, m4a, flac, ogg, aac, webm
+**支持格式**: WAV、MP3、PCM、M4A、FLAC、OGG、AAC、WebM。裸 PCM 按 16 kHz、单声道、有符号 16 位小端解析。上传默认最多 25 MiB，音频默认最长 300 秒。分句时间戳以毫秒计。
+
+`POST /api/v1/asr/recognize/path?audio_path=example.wav` 识别配置的音频目录中的文件，支持目录内的相对路径和绝对路径。
 
 **响应**:
 ```json
@@ -134,12 +120,8 @@ curl -X POST http://localhost:8081/api/v1/tts/synthesize/audio \
 ```
 
 **参数说明**:
-- `text`: 要合成的文本（必填）
-- `speaker`: 说话人，可选值：
-  - `中文女` - 中文女声（默认）
-  - `中文男` - 中文男声
-  - `日语女` - 日语女声
-  - `韩语女` - 韩语女声
+- `text`: 要合成的文本，去掉首尾空白后须为 1–1000 字符
+- `speaker`: 通过 `/api/v1/tts/speakers` 查看可用 ID。省略时优先使用 `中文女`，否则使用第一个配置的音色。
 - `speed`: 语速，范围 0.5-2.0（默认 1.0）
 
 **响应**:
@@ -167,24 +149,44 @@ curl -X POST http://localhost:8081/api/v1/tts/synthesize/audio \
 ```json
 {
   "speakers": [
-    {"id": "中文女", "name": "中文女声", "language": "中文"},
-    {"id": "中文男", "name": "中文男声", "language": "中文"},
-    {"id": "日语女", "name": "日语女声", "language": "日语"},
-    {"id": "韩语女", "name": "韩语女声", "language": "韩语"}
+    {"id": "中文女", "name": "CosyVoice 示例音色", "language": "中文"}
   ]
 }
 ```
 
 ---
 
+### 配置 TTS 音色
+
+如果 CosyVoice 源码内有官方示例录音，可直接试用上面的示例音色。通过 `TTS_SPEAKERS_FILE` 指定 JSON 文件可以改用自己的音色。JSON 键是 API 使用的音色 ID，`wav` 相对于 JSON 所在目录。
+
+```json
+{
+  "中文女": {
+    "name": "中文女声",
+    "language": "中文",
+    "wav": "references/female.wav",
+    "text": "这里填写参考录音逐字对应的文本。"
+  }
+}
+```
+
+ASR 和 TTS 共享每进程一个推理槽。繁忙时响应 HTTP 503，并返回 `Retry-After: 1`。GPU 部署使用一个 Uvicorn worker。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| ASR_MODEL_PATH | /app/models/... | ASR 模型路径 |
-| ASR_DEVICE | cuda:0 | ASR 运行设备 |
-| TTS_MODEL_PATH | /app/models/CosyVoice2-0.5B | TTS 模型路径 |
-| TTSFRD_PATH | /app/models/CosyVoice-ttsfrd | TTSFRD 资源路径 |
+| ASR_MODEL_PATH | `models/` 下的识别模型 | 识别模型目录 |
+| VAD_MODEL_PATH | `models/` 下的 VAD 模型 | 语音活动检测模型目录 |
+| PUNC_MODEL_PATH | `models/` 下的标点模型 | 标点模型目录 |
+| SPK_MODEL_PATH | `models/` 下的 CAM++ 模型 | 说话人分段模型目录 |
+| ASR_DEVICE | 有 CUDA 时为 `cuda:0`，否则为 `cpu` | ASR 运行设备 |
+| ASR_AUDIO_DIR | 项目下的 `audio/` | 路径识别允许访问的目录 |
+| ASR_MAX_AUDIO_BYTES | 26214400 | 单个音频的字节上限 |
+| ASR_MAX_AUDIO_SECONDS | 300 | 音频时长上限（秒） |
+| TTS_MODEL_PATH | 项目下的 `models/CosyVoice2-0.5B` | TTS 模型目录 |
+| TTS_SPEAKERS_FILE | 空 | 音色配置 JSON 文件 |
 
 ## 项目结构
 
@@ -213,16 +215,13 @@ asr-tts-service/
 
 ### ASR 模型
 - FunASR Paraformer-large-vad-punc
-- 下载来源: ModelScope (damo/...)
+- 下载来源: ModelScope (iic/...)
 
 ### TTS 模型
 - CosyVoice2-0.5B
 - 下载来源: ModelScope (iic/CosyVoice2-0.5B)
-- 文本规范化资源: ModelScope (iic/CosyVoice-ttsfrd)
+- Windows 环境使用 WeText 进行文本规范化。
 
-## 已知问题
-
-详见 [报错](报错.md) 文件
 
 ## License
 
