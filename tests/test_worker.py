@@ -2,26 +2,42 @@ import os
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from time import monotonic, sleep
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.worker import InferenceWorker, TTSOnCooldown, WorkerHealth, WorkerNotReady, WorkerTimeout, WorkerUnavailable
+from app.telemetry import request_id
+from app.worker import (
+    InferenceWorker, ModelFailure, TTSOnCooldown, WorkerHealth, WorkerNotReady,
+    WorkerTimeout, WorkerUnavailable, _progress_sender,
+)
 
 
-def fake_model_process(connection, boot_log=None, failing_boots=()):
+def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
     with connection:
         while True:
             operation, arguments, _ = connection.recv()
+            if operation == "tts" and arguments.get("diagnostic_hang"):
+                for phase, event in (("tts_tokens", "started"), ("tts_flow", "started"),
+                                     ("tts_flow", "finished"), ("tts_vocoder", "started")):
+                    connection.send(("progress", (phase, event), None))
+                sleep(60)
             if operation == "hang" or operation == "tts" and arguments.get("hang"):
                 sleep(60)
             if operation == "exit":
                 os._exit(7)
             if operation == "tts_stream":
+                connection.send(("progress", ("tts_tokens", "started"), None))
                 connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
+                if arguments.get("token_error"):
+                    connection.send(("progress", ("tts_tokens", "RuntimeError"), None))
+                    connection.send(("error", "TokenGenerationError", "ready"))
+                    continue
                 if arguments.get("hang"):
                     sleep(60)
                 connection.send(("chunk", (24000, b"\x02\x00"), "ready"))
+                connection.send(("progress", ("tts_tokens", "finished"), None))
                 connection.send(("ok", None, "ready"))
                 continue
             if operation == "boot" and boot_log is not None:
@@ -30,11 +46,27 @@ def fake_model_process(connection, boot_log=None, failing_boots=()):
                 if count in failing_boots:
                     connection.send(("error", "RuntimeError", "disabled"))
                     continue
-            result = {"cuda_available": False, "diarization": False} if operation == "boot" else os.getpid()
+            result = {"cuda_available": cuda, "diarization": False} if operation == "boot" else os.getpid()
             connection.send(("ok", result, "disabled"))
 
 
 class WorkerTests(TestCase):
+    def test_finished_operation_cannot_send_late_progress_into_next_operation(self):
+        connection = Mock()
+        send_lock = Lock()
+        prior, close_prior = _progress_sender(connection, send_lock)
+        prior("tts_tokens", "started")
+        close_prior()
+
+        current, _ = _progress_sender(connection, send_lock)
+        prior("tts_tokens", "finished")
+        current("tts_generate", "started")
+
+        self.assertEqual([entry.args[0] for entry in connection.send.call_args_list], [
+            ("progress", ("tts_tokens", "started"), None),
+            ("progress", ("tts_generate", "started"), None),
+        ])
+
     def test_wait_for_ready_stops_at_deadline_or_terminal_state(self):
         runtime = InferenceWorker(startup_seconds=1, execution_seconds=1)
         runtime._health = WorkerHealth(state="recovering")
@@ -89,6 +121,40 @@ class WorkerTests(TestCase):
         self._wait_for_ready(runtime)
         self.assertNotEqual(runtime.call("pid"), previous_pid)
 
+    def test_tts_timeout_preserves_last_active_stages_and_recovers(self):
+        runtime = InferenceWorker(startup_seconds=20, execution_seconds=0.6,
+                                  target=partial(fake_model_process, cuda=True))
+        self.addCleanup(runtime.close)
+        runtime.start()
+        previous_pid = runtime.call("pid")
+        snapshot = Event()
+        triggers = []
+
+        def record_snapshot(_identifier, _operation, _requested, trigger):
+            triggers.append(trigger)
+            if len(triggers) == 2:
+                snapshot.set()
+
+        token = request_id.set("tts-diagnostic-test")
+        try:
+            with (self.assertLogs("uvicorn.error.service", level="INFO") as captured,
+                  patch("app.worker.record_gpu_snapshot", side_effect=record_snapshot) as sample):
+                with self.assertRaises(WorkerTimeout):
+                    runtime.call("tts", diagnostic_hang=True)
+                self.assertTrue(snapshot.wait(2))
+                self._wait_for_ready(runtime)
+                self.assertNotEqual(runtime.call("asr"), previous_pid)
+            self.assertEqual(sample.call_args.args[:2], ("tts-diagnostic-test", "tts"))
+            self.assertCountEqual(triggers, ["before_deadline", "at_timeout"])
+        finally:
+            request_id.reset(token)
+        self.assertTrue(any("phase=tts_flow event=finished" in line for line in captured.output))
+        self.assertTrue(any(
+            "request_id=tts-diagnostic-test stage=model_timeout" in line
+            and "active_phases=tts_tokens,tts_vocoder last_phase=tts_vocoder last_event=started" in line
+            for line in captured.output
+        ))
+
     def test_stream_close_drains_and_later_timeout_recovers(self):
         runtime = InferenceWorker(startup_seconds=20, execution_seconds=0.6, target=fake_model_process)
         self.addCleanup(runtime.close)
@@ -105,6 +171,18 @@ class WorkerTests(TestCase):
             next(stream)
         self._wait_for_ready(runtime)
         self.assertNotEqual(runtime.call("pid"), previous_pid)
+
+    def test_token_model_error_leaves_asr_available_in_the_same_worker(self):
+        runtime = InferenceWorker(startup_seconds=20, execution_seconds=2, target=fake_model_process)
+        self.addCleanup(runtime.close)
+        runtime.start()
+        pid = runtime.call("pid")
+        stream = runtime.stream(token_error=True)
+        self.assertEqual(next(stream), (24000, b"\x01\x00"))
+        with self.assertRaisesRegex(ModelFailure, "TokenGenerationError"):
+            next(stream)
+        self.assertEqual(runtime.call("asr"), pid)
+        self.assertEqual(runtime.tts_retry_after(), 0)
 
     def test_consecutive_tts_timeouts_survive_worker_restarts(self):
         runtime = InferenceWorker(startup_seconds=20, execution_seconds=0.3, target=fake_model_process)

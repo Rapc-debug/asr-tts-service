@@ -187,6 +187,8 @@ class PCMResponse(StreamingResponse):
                     await write({"type": "http.response.body", "body": first_chunk, "more_body": True})
                     async for _, pcm in pending:
                         await write({"type": "http.response.body", "body": pcm, "more_body": True})
+                    if isinstance(producer_error, HTTPException):
+                        raise StreamDeliveryError(f"model_http_{producer_error.status_code}") from producer_error
                     if producer_error is not None:
                         raise producer_error
                     await write({"type": "http.response.body", "body": b"", "more_body": False})

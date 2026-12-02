@@ -90,7 +90,7 @@ class ASRJobs:
     def _prune(self, now):
         while self._finished:
             finished_at, identifier = self._finished[0]
-            if len(self._finished) <= self.max_results and now - finished_at < self.result_ttl:
+            if len(self._finished) <= self.max_results and now < finished_at + self.result_ttl:
                 break
             self._finished.popleft()
             del self._jobs[identifier]
@@ -135,12 +135,16 @@ class ASRJobs:
                 if self._active is not None and self._active.status == "running":
                     candidates.append(self._active)
                 now = monotonic()
+                self._prune(now)
                 next_deadline = None
                 for job in candidates:
                     if job.deadline <= now:
                         self._expire_job(job)
                     elif next_deadline is None or job.deadline < next_deadline:
                         next_deadline = job.deadline
+                if self._finished:
+                    result_expiry = self._finished[0][0] + self.result_ttl
+                    next_deadline = result_expiry if next_deadline is None else min(next_deadline, result_expiry)
                 self._ready.wait(None if next_deadline is None else max(0, next_deadline - monotonic()))
 
     def _work(self):

@@ -10,9 +10,10 @@ from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter
 
-from app.telemetry import request_id
+from app.telemetry import record_gpu_snapshot, request_id
 
 logger = logging.getLogger("uvicorn.error.service")
+TTS_OPERATIONS = ("tts", "tts_stream", "warmup")
 
 
 class WorkerUnavailable(RuntimeError):
@@ -46,6 +47,25 @@ class WorkerHealth:
     recovery_attempt: int = 0
 
 
+def _progress_sender(connection, send_lock):
+    active = True
+
+    def report(name, event):
+        with send_lock:
+            if active:
+                try:
+                    connection.send(("progress", (name, event), None))
+                except (OSError, EOFError):
+                    pass
+
+    def close():
+        nonlocal active
+        with send_lock:
+            active = False
+
+    return report, close
+
+
 def serve_models(connection):
     # Imports stay in the child so the HTTP process does not load GPU models.
     import torch
@@ -54,6 +74,7 @@ def serve_models(connection):
     from app.tts.service import TTSUnavailable, get_tts_service, tts_status
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    send_lock = Lock()
     with connection:
         while True:
             try:
@@ -61,6 +82,7 @@ def serve_models(connection):
             except EOFError:
                 return
             token = request_id.set(identifier)
+            progress, close_progress = _progress_sender(connection, send_lock) if operation in TTS_OPERATIONS else (None, None)
             try:
                 if operation == "boot":
                     asr = get_asr_service()
@@ -69,17 +91,18 @@ def serve_models(connection):
                     result = get_asr_service().recognize(**arguments)
                 elif operation == "tts":
                     started = perf_counter()
-                    model = get_tts_service()
+                    model = get_tts_service(progress=progress)
                     timings = {"tts_model_ready": (perf_counter() - started) * 1000}
-                    result = model.synthesize(**arguments, timings=timings)
+                    result = model.synthesize(**arguments, timings=timings, progress=progress)
                     result["_worker_ms"] = (perf_counter() - started) * 1000
                     result["_timings"] = timings
                 elif operation == "tts_stream":
-                    for chunk in get_tts_service().stream_pcm(**arguments):
-                        connection.send(("chunk", chunk, tts_status()))
+                    for chunk in get_tts_service(progress=progress).stream_pcm(**arguments, progress=progress):
+                        with send_lock:
+                            connection.send(("chunk", chunk, tts_status()))
                     result = None
                 elif operation == "warmup":
-                    get_tts_service(warm_up=True)
+                    get_tts_service(warm_up=True, progress=progress)
                     result = None
                 else:
                     raise ValueError("Unknown worker operation")
@@ -92,6 +115,8 @@ def serve_models(connection):
                 )
                 reply = ("error", type(exc).__name__, tts_status())
             finally:
+                if close_progress is not None:
+                    close_progress()
                 request_id.reset(token)
             connection.send(reply)
 
@@ -238,25 +263,59 @@ class InferenceWorker:
                 connection.send((operation, arguments, identifier))
                 while not stopped.is_set():
                     reply = connection.recv()
-                    if not enqueue(True, reply) or reply[0] != "chunk":
+                    if not enqueue(True, reply) or reply[0] not in ("chunk", "progress"):
                         return
             except Exception as exc:
                 enqueue(False, exc)
 
         # Even a stalled send or a partially received reply is subject to the deadline.
-        deadline = monotonic() + seconds
+        started = last_at = monotonic()
+        deadline = started + seconds
+        sample_gpu = operation in TTS_OPERATIONS and self._health.cuda_available
+        snapshot_at = deadline - min(2.5, seconds / 2)
+        sampled_before_timeout = False
+        active_phases = {}
+        last_phase, last_event = "-", "-"
+
+        def sample(trigger):
+            Thread(target=record_gpu_snapshot, args=(identifier, operation, perf_counter(), trigger),
+                   name="gpu-timeout-snapshot", daemon=True).start()
+
         Thread(target=transfer, name="model-ipc", daemon=True).start()
         try:
             while not self._closing.is_set():
-                remaining = deadline - monotonic()
+                now = monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
+                    if operation in TTS_OPERATIONS:
+                        logger.warning(
+                            "request_id=%s stage=model_timeout operation=%s active_phases=%s "
+                            "last_phase=%s last_event=%s idle_ms=%.1f",
+                            identifier, operation, ",".join(active_phases) or "-",
+                            last_phase, last_event, (monotonic() - last_at) * 1000,
+                        )
+                        if sample_gpu:
+                            sample("at_timeout")
                     raise WorkerTimeout(f"{operation} exceeded its execution deadline")
+                if sample_gpu and not sampled_before_timeout and now >= snapshot_at:
+                    sampled_before_timeout = True
+                    sample("before_deadline")
                 try:
                     ok, reply = replies.get(timeout=min(remaining, 0.2))
                 except Empty:
                     continue
                 if not ok:
                     raise WorkerUnavailable("Model process disconnected") from reply
+                if reply[0] == "progress":
+                    last_phase, last_event = reply[1]
+                    last_at = monotonic()
+                    if last_event == "started":
+                        active_phases[last_phase] = None
+                    else:
+                        active_phases.pop(last_phase, None)
+                    logger.info("request_id=%s stage=tts_progress operation=%s phase=%s event=%s elapsed_ms=%.1f",
+                                identifier, operation, last_phase, last_event, (last_at - started) * 1000)
+                    continue
                 yield reply
                 if reply[0] != "chunk":
                     return
@@ -272,7 +331,7 @@ class InferenceWorker:
         return self._execute("tts_stream", arguments)
 
     def _execute(self, operation: str, arguments: dict):
-        is_tts = operation in ("tts", "tts_stream", "warmup")
+        is_tts = operation in TTS_OPERATIONS
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
             raise TTSOnCooldown(retry_after)

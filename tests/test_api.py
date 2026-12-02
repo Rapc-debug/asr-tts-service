@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import TestCase
@@ -19,10 +19,33 @@ from app.asr.jobs import ASRJobs
 from app.inference import inference_slot
 from app.main import app
 from app.tts import service as tts
-from app.worker import InferenceWorker, WorkerHealth, WorkerTimeout, WorkerUnavailable
+from app.worker import InferenceWorker, ModelFailure, WorkerHealth, WorkerTimeout, WorkerUnavailable
 
 
 class ASRTests(TestCase):
+    def test_completed_job_expires_without_polling_or_new_work(self):
+        jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=0.2)
+        ran = Event()
+
+        def run(_job):
+            ran.set()
+            return {"text": "本地测试"}
+
+        jobs.start()
+        try:
+            identifier = jobs.submit(TemporaryDirectory(), run)
+            self.assertTrue(ran.wait(2))
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                with jobs._ready:
+                    if identifier not in jobs._jobs:
+                        break
+                sleep(0.01)
+            else:
+                self.fail("Expired transcript was retained in an idle worker")
+        finally:
+            jobs.close()
+
     def test_decoding_allows_another_request_to_use_the_inference_slot(self):
         model = Mock()
         model.health.return_value = WorkerHealth(state="ready")
@@ -413,8 +436,42 @@ class TTSTests(TestCase):
             self.assertEqual(response.headers["x-audio-sample-rate"], "24000")
             self.assertEqual(response.content, b"\x01\x00\x02\x00")
             self.assertEqual(client.post(route, json={"text": "你好", "speed": 1.1}).status_code, 400)
+            model.stream.side_effect = ModelFailure("TokenGenerationError")
+            failed = client.post(route, json={"text": "你好"})
+            self.assertEqual(failed.status_code, 500)
+            self.assertEqual(failed.json(), {"detail": "语音合成失败"})
             model.stream.side_effect = WorkerTimeout
             self.assertEqual(client.post(route, json={"text": "你好"}).status_code, 504)
+
+    def test_model_error_after_pcm_begins_aborts_the_http_stream(self):
+        def chunks():
+            yield 24000, b"\x01\x00"
+            raise ModelFailure("TokenGenerationError")
+
+        model = Mock()
+        model.stream.return_value = chunks()
+        messages = []
+
+        async def exchange():
+            async def send(message):
+                messages.append(message)
+
+            response = tts_routes.PCMResponse(tts_routes._stream_pcm("test", "demo"))
+            with anyio.fail_after(2):
+                await response({"type": "http"}, anyio.sleep_forever, send)
+
+        with (patch.object(tts_routes, "worker", model),
+              self.assertLogs("uvicorn.error.service") as captured,
+              self.assertRaisesRegex(tts_routes.StreamDeliveryError, "model_http_500")):
+            anyio.run(exchange)
+        self.assertEqual(messages[0]["status"], 200)
+        self.assertEqual(messages[1]["body"], b"\x01\x00")
+        self.assertTrue(messages[1]["more_body"])
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(any("stage=tts_stream_delivery" in line and "outcome=model_http_500" in line
+                            for line in captured.output))
+        with inference_slot():
+            pass  # The TTS failure released the shared slot.
 
     def test_stream_closes_its_iterator_when_the_client_disconnects(self):
         released = Event()
@@ -501,6 +558,10 @@ class TTSTests(TestCase):
     def test_metadata_omits_wav_encoding(self):
         service = object.__new__(tts.TTSService)
         service.model = Mock(sample_rate=24000)
+        noop = Mock()
+        service.model.model = SimpleNamespace(lock=Lock(), llm_job=noop, token2wav=noop,
+                                             flow=SimpleNamespace(inference=noop),
+                                             hift=SimpleNamespace(inference=noop))
         service.model.inference_zero_shot.return_value = [{"tts_speech": torch.zeros(1, 2)}]
         with patch("torchaudio.save") as save:
             self.assertNotIn("audio", service.synthesize("test", include_audio=False))

@@ -128,7 +128,7 @@ class InferenceQueue:
 ASR_JOB_WAIT_SECONDS = float(os.getenv("ASR_JOB_WAIT_SECONDS", "300"))
 _inference_queue = InferenceQueue(
     max_waiters=int(os.getenv("INFERENCE_MAX_WAITERS", "3")),
-    wait_seconds=float(os.getenv("INFERENCE_WAIT_SECONDS", "6")),
+    wait_seconds=float(os.getenv("INFERENCE_WAIT_SECONDS", "8")),
     job_wait_seconds=ASR_JOB_WAIT_SECONDS,
     foreground_burst=int(os.getenv("INFERENCE_FOREGROUND_BURST", "3")),
     short_asr_burst=int(os.getenv("INFERENCE_SHORT_ASR_BURST", "2")),

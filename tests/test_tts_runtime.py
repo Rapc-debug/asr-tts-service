@@ -1,19 +1,191 @@
 import logging
+from threading import Event, Lock, Thread
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
 from app.telemetry import cosyvoice_text_filter
+from app.tts.diagnostics import TokenGenerationError, observe_synthesis
 from app.tts import service as tts
 
 
 class TTSRuntimeTests(TestCase):
+    def test_stage_observers_cover_token_thread_and_restore_model_after_failure(self):
+        def tokens(*_):
+            return None
+
+        def vocoder():
+            raise RuntimeError("private input")
+
+        model = SimpleNamespace(llm_job=tokens, flow=SimpleNamespace(inference=tokens),
+                                hift=SimpleNamespace(inference=vocoder), token2wav=tokens, lock=Lock(),
+                                llm_end_dict={}, tts_speech_token_dict={}, hift_cache_dict={})
+        events = []
+        with self.assertRaises(RuntimeError), observe_synthesis(model, lambda *event: events.append(event)):
+            thread = Thread(target=model.llm_job, args=("test-uuid",))
+            thread.start()
+            thread.join()
+            model.flow.inference()
+            model.hift.inference()
+
+        self.assertEqual(events, [
+            ("tts_generate", "started"), ("tts_tokens", "started"), ("tts_tokens", "finished"),
+            ("tts_flow", "started"), ("tts_flow", "finished"), ("tts_vocoder", "started"),
+            ("tts_vocoder", "RuntimeError"), ("tts_generate", "RuntimeError"),
+        ])
+        self.assertIs(model.llm_job, tokens)
+        self.assertIs(model.hift.inference, vocoder)
+
+    def test_token_thread_failure_stops_conversion_and_cleans_up_only_its_session(self):
+        def tokens(*_):
+            raise RuntimeError("private input")
+
+        def convert(*_, **__):
+            self.fail("Incomplete tokens reached the audio model")
+
+        model = SimpleNamespace(
+            llm_job=tokens, token2wav=convert, lock=Lock(),
+            llm_end_dict={"broken": False, "other": False},
+            tts_speech_token_dict={"broken": [1, 2], "other": [3]},
+            hift_cache_dict={"broken": None, "other": None},
+            flow=SimpleNamespace(inference=convert), hift=SimpleNamespace(inference=convert),
+        )
+        with self.assertRaisesRegex(TokenGenerationError, "RuntimeError"), observe_synthesis(model, None):
+            thread = Thread(target=model.llm_job, args=("broken",))
+            thread.start()
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(model.llm_end_dict["broken"])
+            model.token2wav(uuid="broken")
+
+        self.assertEqual(model.llm_end_dict, {"other": False})
+        self.assertEqual(model.tts_speech_token_dict, {"other": [3]})
+        self.assertEqual(model.hift_cache_dict, {"other": None})
+        self.assertIs(model.llm_job, tokens)
+        self.assertIs(model.token2wav, convert)
+
+    def test_token_failure_during_waveform_conversion_discards_that_chunk(self):
+        conversion_started, failed = Event(), Event()
+
+        def tokens(*_):
+            self.assertTrue(conversion_started.wait(1))
+            raise RuntimeError("injected token failure")
+
+        def report(stage, outcome):
+            if (stage, outcome) == ("tts_tokens", "RuntimeError"):
+                failed.set()
+
+        def convert(*_, **__):
+            conversion_started.set()
+            self.assertTrue(failed.wait(1))
+            thread.join(1)
+            return "incomplete audio"
+
+        model = SimpleNamespace(llm_job=tokens, flow=SimpleNamespace(inference=convert),
+                                hift=SimpleNamespace(inference=convert), token2wav=convert, lock=Lock(),
+                                llm_end_dict={"broken": False}, tts_speech_token_dict={"broken": [1]},
+                                hift_cache_dict={"broken": None})
+        with self.assertRaises(TokenGenerationError), observe_synthesis(model, report):
+            thread = Thread(target=model.llm_job, args=("broken",))
+            thread.start()
+            model.token2wav(uuid="broken")
+        self.assertEqual(model.llm_end_dict, {})
+
+    def test_acoustic_failure_waits_for_live_token_thread_and_releases_session(self):
+        token_started, cleanup_started, allow_exit, request_returned = (Event() for _ in range(4))
+
+        def tokens(*_):
+            token_started.set()
+            allow_exit.wait(5)
+
+        def fail_conversion(**_):
+            raise RuntimeError("acoustic model failure")
+
+        def report(stage, outcome):
+            if (stage, outcome) == ("tts_token_cleanup", "started"):
+                cleanup_started.set()
+
+        model = SimpleNamespace(
+            llm_job=tokens, token2wav=fail_conversion, lock=Lock(),
+            llm_end_dict={"failed": False}, tts_speech_token_dict={"failed": [1]},
+            hift_cache_dict={"failed": None}, flow=SimpleNamespace(inference=fail_conversion),
+            hift=SimpleNamespace(inference=fail_conversion),
+        )
+        errors = []
+
+        def synthesize():
+            try:
+                with observe_synthesis(model, report):
+                    Thread(target=model.llm_job, args=("failed",)).start()
+                    self.assertTrue(token_started.wait(2))
+                    model.token2wav(uuid="failed")
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                request_returned.set()
+
+        request = Thread(target=synthesize)
+        request.start()
+        try:
+            self.assertTrue(cleanup_started.wait(2))
+            self.assertFalse(request_returned.is_set())
+            self.assertIn("failed", model.tts_speech_token_dict)
+        finally:
+            allow_exit.set()
+            request.join(2)
+        self.assertFalse(request.is_alive())
+        self.assertEqual([str(exc) for exc in errors], ["acoustic model failure"])
+        self.assertEqual(model.llm_end_dict, {})
+        self.assertEqual(model.hift_cache_dict, {})
+        self.assertEqual(model.tts_speech_token_dict, {})
+
+    def test_token_target_called_after_scope_exit_skips_model_work(self):
+        def unexpected(*_):
+            self.fail("A delayed token thread started model work after synthesis closed")
+
+        model = SimpleNamespace(
+            llm_job=unexpected, token2wav=unexpected, lock=Lock(),
+            llm_end_dict={"delayed": False}, tts_speech_token_dict={"delayed": []},
+            hift_cache_dict={"delayed": None}, flow=SimpleNamespace(inference=unexpected),
+            hift=SimpleNamespace(inference=unexpected),
+        )
+        with observe_synthesis(model, None):
+            bound_target = model.llm_job
+        bound_target("delayed")
+        self.assertEqual(model.llm_end_dict, {})
+        self.assertEqual(model.hift_cache_dict, {})
+        self.assertEqual(model.tts_speech_token_dict, {})
+
+    def test_scope_exit_stops_token_iteration_and_closes_the_model_generator(self):
+        generated, closed = [], Event()
+
+        def infer():
+            try:
+                for token in range(10):
+                    generated.append(token)
+                    yield token
+            finally:
+                closed.set()
+
+        model = SimpleNamespace(
+            lock=Lock(), llm=SimpleNamespace(inference=infer), llm_job=infer, token2wav=infer,
+            flow=SimpleNamespace(inference=infer), hift=SimpleNamespace(inference=infer),
+        )
+        with observe_synthesis(model, None):
+            tokens = model.llm.inference()
+            self.assertEqual(next(tokens), 0)
+        self.assertEqual(list(tokens), [])
+        self.assertEqual(generated, [0])
+        self.assertTrue(closed.is_set())
+        self.assertIs(model.llm.inference, infer)
+
     def test_preload_finishes_warmup_before_marking_ready(self):
         with (
             patch.multiple(tts, COSYVOICE_AVAILABLE=True, _tts_service=None, _status="cold", _retry_at=0),
             patch.object(tts, "TTSService") as build,
         ):
             model = build.return_value
-            model.warm_up.side_effect = lambda: self.assertEqual(tts.tts_status(), "loading")
+            model.warm_up.side_effect = lambda **_: self.assertEqual(tts.tts_status(), "loading")
             self.assertIs(tts.get_tts_service(warm_up=True), model)
             model.warm_up.assert_called_once()
             self.assertEqual(tts.tts_status(), "ready")

@@ -26,7 +26,7 @@ WAV = "/api/v1/tts/synthesize/audio"
 STREAM = "/api/v1/tts/synthesize/stream"
 BOUNDARY = "local-gpu-benchmark"
 MULTIPART = f"multipart/form-data; boundary={BOUNDARY}"
-TTS_BODY = json.dumps({"text": "这是本地混合负载验收测试。"}).encode()
+TTS_TEXT = "这是本地混合负载验收测试。"
 STREAM_BODY = json.dumps({
     "text": "这是语音服务的流式合成验收。收到第一段音频后，客户端可以边接收后续内容边播放。"
 }).encode()
@@ -51,6 +51,12 @@ class StageRecords(logging.Handler):
     def get(self, identifier):
         with self.lock:
             return dict(self.records.get(identifier, {}))
+
+
+class JobIncomplete(RuntimeError):
+    def __init__(self, state):
+        super().__init__(f"ASR job did not finish successfully: {state['status']}, {state['error']}")
+        self.outcome = "job_poll_timeout" if state["status"] in ("queued", "running") else "job_failed"
 
 
 def upload(data):
@@ -108,7 +114,9 @@ def check_wav(body):
 
 
 def wait_for_job(port, submitted):
-    deadline = monotonic() + 150
+    wait_seconds = float(os.getenv("ASR_JOB_WAIT_SECONDS", "300"))
+    execution_seconds = float(os.getenv("INFERENCE_EXECUTION_SECONDS", "120"))
+    deadline = monotonic() + wait_seconds + execution_seconds + 10
     job_id = checked_json(submitted, 202)["job_id"]
     job_path = urlsplit(submitted[1]["location"]).path
     if job_path != f"{JOBS}/{job_id}":
@@ -118,7 +126,7 @@ def wait_for_job(port, submitted):
         if state["status"] == "succeeded" and state["result"]["text"]:
             return
         if state["status"] not in ("queued", "running") or monotonic() >= deadline:
-            raise RuntimeError(f"ASR job did not finish successfully: {state['status']}, {state['error']}")
+            raise JobIncomplete(state)
         sleep(0.3)
 
 
@@ -132,10 +140,16 @@ def mixed_round(port, stages, workload):
         response = request(port, path, payload, mime, audio=path == WAV)
         status, headers, body, elapsed, first = response
         accepted_job = path == JOBS and status == 202
+        outcome = str(status)
         submit_ms = None
         if accepted_job:
-            wait_for_job(port, response)
             submit_ms = round(elapsed, 1)
+            try:
+                wait_for_job(port, response)
+            except JobIncomplete as exc:
+                outcome = exc.outcome
+            else:
+                outcome = "job_succeeded"
             elapsed = (perf_counter() - started) * 1000
         if status == 200:
             if path == WAV:
@@ -144,7 +158,6 @@ def mixed_round(port, stages, workload):
                 raise RuntimeError(f"Empty transcript for {label}")
         identifier = headers.get("x-request-id")
         measurements = stages.get(identifier)
-        outcome = "job_succeeded" if accepted_job else str(status)
         if status == 503:
             for stage in ("asr_preprocess", "queue"):
                 if stage in measurements and measurements[stage]["outcome"] in ("full", "timeout"):
@@ -191,9 +204,14 @@ def summarize(results):
         entries = [entry for entry in results if entry["route"] == label]
         routes[label] = {
             "outcomes": Counter(entry["outcome"] for entry in entries),
-            "p95_success_ms": p95([entry["ms"] for entry in entries if entry["status"] in (200, 202)]),
+            "p95_success_ms": p95([entry["ms"] for entry in entries if entry["outcome"] in ("200", "job_succeeded")]),
         }
-    return {"requests": len(results), "statuses": Counter(entry["status"] for entry in results), "routes": routes}
+    return {
+        "requests": len(results),
+        "completed": sum(entry["outcome"] in ("200", "job_succeeded") for entry in results),
+        "statuses": Counter(entry["status"] for entry in results),
+        "routes": routes,
+    }
 
 
 def run(args, port, stages):
@@ -202,6 +220,7 @@ def run(args, port, stages):
     short = pack_wav(short_frames[:16000 * 2 * 7])
     medium = pack_wav(frames)
     long = pack_wav((frames * 4)[:16000 * 2 * 295])
+    tts_body = json.dumps({"text": args.tts_text}).encode()
     health = checked_json(request(port, "/health"))
     if not health["cuda_available"]:
         raise RuntimeError("This benchmark requires a CUDA-capable local environment")
@@ -209,40 +228,58 @@ def run(args, port, stages):
     solo = request(port, ASR, long, MULTIPART)
     if not checked_json(solo)["text"]:
         raise RuntimeError("The standalone long audio contains no recognized speech")
-    wav = request(port, WAV, TTS_BODY, "application/json", audio=True)
+    wav = request(port, WAV, tts_body, "application/json", audio=True)
     if wav[0] != 200:
         raise RuntimeError(f"TTS smoke request returned HTTP {wav[0]}")
     check_wav(wav[2])
     modes = ("sync", "async") if args.medium_mode == "compare" else (args.medium_mode,)
-    profiles = [(mode, mode, None) for mode in modes]
-    if args.compare_short_asr:
+    profiles = [(mode, mode, {}) for mode in modes]
+    queue = None
+    if args.compare_short_asr or args.compare_wait_seconds:
         from app.inference import _inference_queue
 
-        configured_burst = _inference_queue.short_asr_burst
+        queue = _inference_queue
+    if args.compare_short_asr:
+        configured_burst = queue.short_asr_burst
         if configured_burst == 0:
             raise ValueError("Short ASR comparison requires a positive INFERENCE_SHORT_ASR_BURST")
-        profiles = [("alternating", args.medium_mode, 0), ("short_asr_first", args.medium_mode, configured_burst)]
+        profiles = [
+            ("alternating", args.medium_mode, {"short_asr_burst": 0}),
+            ("short_asr_first", args.medium_mode, {"short_asr_burst": configured_burst}),
+        ]
+    elif args.compare_wait_seconds:
+        profiles = [
+            (f"wait_{seconds!r}s", args.medium_mode, {"wait_seconds": seconds})
+            for seconds in args.compare_wait_seconds
+        ]
+    original = {key: getattr(queue, key) for key in profiles[0][2]}
     by_profile = {name: [] for name, _, _ in profiles}
     results = []
-    for index in range(args.rounds):
-        for name, mode, short_burst in (profiles if index % 2 == 0 else reversed(profiles)):
-            if short_burst is not None:
-                _inference_queue.short_asr_burst = short_burst
-            workload = [
-                ("short_asr", ASR, short, MULTIPART), ("long_asr", JOBS if args.async_long else ASR, long, MULTIPART),
-                ("tts", WAV, TTS_BODY, "application/json"), ("short_asr", ASR, short, MULTIPART),
-                ("medium_asr", JOBS if mode == "async" else ASR, medium, MULTIPART),
-                ("tts", WAV, TTS_BODY, "application/json"),
-            ]
-            batch = mixed_round(port, stages, workload)
-            for entry in batch:
-                entry.update(round=index + 1, medium_mode=mode, profile=name)
-            results.extend(batch)
-            by_profile[name].extend(batch)
-    if args.compare_short_asr:
-        _inference_queue.short_asr_burst = configured_burst
+    try:
+        for index in range(args.rounds):
+            for name, mode, settings in (profiles if index % 2 == 0 else reversed(profiles)):
+                for key, value in settings.items():
+                    setattr(queue, key, value)
+                workload = [
+                    ("short_asr", ASR, short, MULTIPART),
+                    ("long_asr", JOBS if args.async_long else ASR, long, MULTIPART),
+                    ("tts", WAV, tts_body, "application/json"),
+                    ("short_asr", ASR, short, MULTIPART),
+                    ("medium_asr", JOBS if mode == "async" else ASR, medium, MULTIPART),
+                    ("tts", WAV, tts_body, "application/json"),
+                ]
+                batch = mixed_round(port, stages, workload)
+                for entry in batch:
+                    entry.update(round=index + 1, medium_mode=mode, profile=name)
+                results.extend(batch)
+                by_profile[name].extend(batch)
+    finally:
+        for key, value in original.items():
+            setattr(queue, key, value)
     report = {
         **summarize(results),
+        "asr_device_override": os.getenv("ASR_DEVICE"),
+        "tts_text_chars": len(args.tts_text),
         "standalone_long_asr_ms": round(solo[3], 1), "standalone_tts_ms": round(wav[3], 1),
         "results": results,
     }
@@ -250,6 +287,11 @@ def run(args, port, stages):
         report["medium_profiles"] = {name: summarize(entries) for name, entries in by_profile.items()}
     if args.compare_short_asr:
         report["short_asr_profiles"] = {name: summarize(entries) for name, entries in by_profile.items()}
+    if args.compare_wait_seconds:
+        report["wait_profiles"] = {
+            name: {"wait_seconds": settings["wait_seconds"], **summarize(by_profile[name])}
+            for name, _, settings in profiles
+        }
     if args.extended:
         report["extended"] = extended_checks(port, long)
     return report
@@ -267,12 +309,22 @@ def main():
                         help="Route medium ASR synchronously, via jobs, or compare the two in alternating rounds")
     parser.add_argument("--compare-short-asr", action="store_true",
                         help="Compare normal alternation and short ASR priority on one warm server")
+    parser.add_argument("--compare-wait-seconds", type=float, nargs=2, metavar=("FIRST", "SECOND"),
+                        help="Compare two foreground queue budgets on one warm server")
+    parser.add_argument("--tts-text", default=TTS_TEXT, help="Speech to synthesize in the mixed workload")
     parser.add_argument("--report", type=Path, help="Save results as JSON")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    if args.compare_short_asr and args.medium_mode == "compare":
-        parser.error("Compare one variable at a time by choosing sync or async for --medium-mode")
+    if sum((args.medium_mode == "compare", args.compare_short_asr, bool(args.compare_wait_seconds))) > 1:
+        parser.error("Compare one variable at a time")
+    if args.compare_wait_seconds and (len(set(args.compare_wait_seconds)) != 2 or any(
+        not math.isfinite(seconds) or seconds <= 0 for seconds in args.compare_wait_seconds
+    )):
+        parser.error("--compare-wait-seconds requires two distinct, finite positive budgets")
+    args.tts_text = args.tts_text.strip()
+    if not 1 <= len(args.tts_text) <= 1000:
+        parser.error("--tts-text requires 1 to 1000 characters")
     sys.path.insert(0, str(args.app_dir.resolve()))
     os.environ["TTS_PRELOAD"] = "1"
     os.environ.setdefault("MODELSCOPE_CACHE", str(ROOT / "venv" / "modelscope-cache"))
@@ -306,8 +358,9 @@ def main():
                 args.report.parent.mkdir(parents=True, exist_ok=True)
                 args.report.write_text(encoded + "\n", encoding="utf-8")
             print(encoded, flush=True)
-            if any(entry["status"] not in (200, 202, 503) for entry in report["results"]):
-                raise RuntimeError("The mixed load returned an unexpected HTTP status")
+            if any(entry["status"] not in (200, 202, 503) or entry["outcome"] in ("job_failed", "job_poll_timeout")
+                   for entry in report["results"]):
+                raise RuntimeError("The mixed load returned an unexpected HTTP status or an incomplete ASR job")
         finally:
             server.should_exit = True
             thread.join(35)

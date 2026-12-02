@@ -1,4 +1,6 @@
 import logging
+import shutil
+import subprocess
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -21,6 +23,29 @@ def record_duration(stage: str, duration_ms: float, outcome: str = "ok") -> None
 
 def record_stage(stage: str, started: float, outcome: str = "ok") -> None:
     record_duration(stage, (perf_counter() - started) * 1000, outcome)
+
+
+def record_gpu_snapshot(identifier: str, operation: str, requested: float, trigger: str) -> None:
+    command = shutil.which("nvidia-smi")
+    if command is None:
+        return
+    try:
+        completed = subprocess.run(
+            [command, "--query-gpu=index,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.info("request_id=%s stage=gpu_snapshot operation=%s trigger=%s outcome=%s",
+                    identifier, operation, trigger, type(exc).__name__)
+        return
+    for line in completed.stdout.splitlines():
+        values = [value.strip() for value in line.split(",")]
+        if len(values) == 4 and all(value.isdecimal() or value == "[N/A]" for value in values):
+            logger.info(
+                "request_id=%s stage=gpu_snapshot operation=%s trigger=%s delay_ms=%.1f gpu_index=%s "
+                "memory_used_mib=%s memory_total_mib=%s utilization_pct=%s",
+                identifier, operation, trigger, (perf_counter() - requested) * 1000, *values,
+            )
 
 
 @contextmanager

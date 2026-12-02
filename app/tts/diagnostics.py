@@ -1,0 +1,135 @@
+"""Observe and supervise the pinned CosyVoice2 pipeline."""
+
+from contextlib import ExitStack, closing, contextmanager
+from functools import wraps
+from threading import Event, current_thread
+
+
+class TokenGenerationError(RuntimeError):
+    pass
+
+
+@contextmanager
+def phase(progress, name):
+    if progress is None:
+        yield
+        return
+
+    progress(name, "started")
+    try:
+        yield
+    except Exception as exc:
+        progress(name, type(exc).__name__)
+        raise
+    else:
+        progress(name, "finished")
+
+
+def _observe_call(original, progress, name):
+    @wraps(original)
+    def observed(*args, **kwargs):
+        with phase(progress, name):
+            return original(*args, **kwargs)
+
+    return observed
+
+
+def _stop_token_iterator(original, stop):
+    @wraps(original)
+    def generate(*args, **kwargs):
+        with closing(original(*args, **kwargs)) as tokens:
+            while not stop.is_set():
+                try:
+                    token = next(tokens)
+                except StopIteration:
+                    return
+                if not stop.is_set():
+                    yield token
+
+    return generate
+
+
+@contextmanager
+def observe_synthesis(model, progress):
+    failures = {}
+    sessions = set()
+    token_threads = set()
+    closed = Event()
+    run_tokens = model.llm_job
+    convert_tokens = model.token2wav
+
+    def clear_session(session):
+        model.tts_speech_token_dict.pop(session, None)
+        model.llm_end_dict.pop(session, None)
+        model.hift_cache_dict.pop(session, None)
+
+    def generate_tokens(*args):
+        session = args[-1]  # The pinned model passes its session UUID last.
+        thread = current_thread()
+        with model.lock:
+            if closed.is_set():
+                clear_session(session)
+                return
+            sessions.add(session)
+            token_threads.add(thread)
+        try:
+            with phase(progress, "tts_tokens"):
+                run_tokens(*args)
+        except Exception as exc:
+            with model.lock:
+                failures[session] = type(exc).__name__
+                # Wake the streaming loop. The conversion hook reports the failure
+                # before the model uses any incomplete tokens.
+                model.llm_end_dict[session] = True
+        finally:
+            with model.lock:
+                token_threads.discard(thread)
+
+    def check_tokens(request):
+        with model.lock:
+            failure = failures.get(request)
+        if failure is not None:
+            raise TokenGenerationError(f"CosyVoice2 token generation failed: {failure}")
+
+    def tokens_to_waveform(*args, uuid, **kwargs):
+        check_tokens(uuid)
+        result = convert_tokens(*args, uuid=uuid, **kwargs)
+        check_tokens(uuid)
+        return result
+
+    # The token thread takes its target from llm_job when synthesis begins.
+    stages = [
+        (model, "llm_job", generate_tokens),
+        (model, "token2wav", tokens_to_waveform),
+        (model.flow, "inference", _observe_call(model.flow.inference, progress, "tts_flow")),
+        (model.hift, "inference", _observe_call(model.hift.inference, progress, "tts_vocoder")),
+    ]
+    llm = getattr(model, "llm", None)
+    for name in ("inference", "inference_bistream"):
+        generate = getattr(llm, name, None)
+        if generate is not None:
+            stages.append((llm, name, _stop_token_iterator(generate, closed)))
+    with ExitStack() as restore, phase(progress, "tts_generate"):
+        for owner, attribute, wrapper in stages:
+            original = getattr(owner, attribute)
+            if attribute in vars(owner):
+                restore.callback(setattr, owner, attribute, original)
+            else:
+                restore.callback(delattr, owner, attribute)
+            setattr(owner, attribute, wrapper)
+        try:
+            yield
+        finally:
+            with model.lock:
+                closed.set()
+                remaining = tuple(token_threads)
+            if remaining:
+                # A flow or vocoder failure can unwind while the token thread is
+                # still using the device. Keep the slot until it exits or the
+                # parent's existing execution deadline replaces the worker.
+                with phase(progress, "tts_token_cleanup"):
+                    for thread in remaining:
+                        thread.join()
+            with model.lock:
+                for session in sessions:
+                    clear_session(session)

@@ -11,6 +11,7 @@ from pathlib import Path
 from time import monotonic, perf_counter
 
 from app.telemetry import cosyvoice_text_filter, measure_stage
+from app.tts.diagnostics import observe_synthesis, phase
 
 logger = logging.getLogger("uvicorn.error.service")
 _cosyvoice_spec = find_spec("cosyvoice")
@@ -85,25 +86,28 @@ class TTSService:
                 raise RuntimeError(f"音色注册失败: {speaker}")
         logger.info("CosyVoice2 loaded with %d speakers", len(references))
 
-    def warm_up(self):
+    def warm_up(self, *, progress=None):
         speaker = next(iter(speaker_references()))
-        self.synthesize("你好，语音服务正在预热。", speaker, include_audio=False)
+        self.synthesize("你好，语音服务正在预热。", speaker, include_audio=False, progress=progress)
 
-    def stream_pcm(self, text: str, speaker: str):
+    def stream_pcm(self, text: str, speaker: str, *, progress=None):
         import torch
 
         model = self.model.model
         initial_hop = model.token_hop_len
         has_audio = False
         try:
-            for output in self.model.inference_zero_shot(
-                text, "", "", zero_shot_spk_id=speaker, stream=True,
-            ):
-                samples = output["tts_speech"]
-                if samples.numel():
-                    has_audio = True
-                    pcm = samples.float().mul(32768).round().clamp(-32768, 32767).to(torch.int16)
-                    yield self.model.sample_rate, pcm.cpu().numpy().astype("<i2", copy=False).tobytes()
+            with observe_synthesis(model, progress):
+                for output in self.model.inference_zero_shot(
+                    text, "", "", zero_shot_spk_id=speaker, stream=True,
+                ):
+                    samples = output["tts_speech"]
+                    if samples.numel():
+                        has_audio = True
+                        with phase(progress, "tts_pcm_encode"):
+                            pcm = samples.float().mul(32768).round().clamp(-32768, 32767).to(torch.int16)
+                            data = pcm.cpu().numpy().astype("<i2", copy=False).tobytes()
+                        yield self.model.sample_rate, data
         finally:
             # The pinned CosyVoice2 implementation grows the token hop in-place while streaming.
             model.token_hop_len = initial_hop
@@ -112,19 +116,20 @@ class TTSService:
 
     def synthesize(
         self, text: str, speaker: str = DEFAULT_SPEAKER, speed: float = 1.0,
-        *, include_audio: bool = True, timings: dict[str, float] | None = None,
+        *, include_audio: bool = True, timings: dict[str, float] | None = None, progress=None,
     ) -> dict:
         started = perf_counter()
         chunks = []
         has_audio = False
-        for output in self.model.inference_zero_shot(
-            text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed,
-        ):
-            chunk = output["tts_speech"]
-            if chunk.numel() > 0:
-                has_audio = True
-                if include_audio:
-                    chunks.append(chunk)
+        with observe_synthesis(self.model.model, progress):
+            for output in self.model.inference_zero_shot(
+                text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed,
+            ):
+                chunk = output["tts_speech"]
+                if chunk.numel() > 0:
+                    has_audio = True
+                    if include_audio:
+                        chunks.append(chunk)
         if not has_audio:
             raise RuntimeError("CosyVoice2 did not return audio")
         if timings is not None:
@@ -132,15 +137,16 @@ class TTSService:
         result = {"text": text, "speaker": speaker, "speed": speed}
         if include_audio:
             started = perf_counter()
-            import torch
-            import torchaudio
+            with phase(progress, "tts_encode_wav"):
+                import torch
+                import torchaudio
 
-            audio = io.BytesIO()
-            torchaudio.save(
-                audio, torch.cat(chunks, dim=-1), self.model.sample_rate,
-                format="wav", encoding="PCM_S", bits_per_sample=16,
-            )
-            result["audio"] = audio.getvalue()
+                audio = io.BytesIO()
+                torchaudio.save(
+                    audio, torch.cat(chunks, dim=-1), self.model.sample_rate,
+                    format="wav", encoding="PCM_S", bits_per_sample=16,
+                )
+                result["audio"] = audio.getvalue()
             if timings is not None:
                 timings["tts_wav_encode"] = (perf_counter() - started) * 1000
         return result
@@ -155,7 +161,7 @@ def tts_status() -> str:
     return _status if COSYVOICE_AVAILABLE else "disabled"
 
 
-def get_tts_service(*, warm_up: bool = False) -> TTSService:
+def get_tts_service(*, warm_up: bool = False, progress=None) -> TTSService:
     global _tts_service, _status, _retry_at
     if _tts_service is not None:
         return _tts_service
@@ -164,11 +170,11 @@ def get_tts_service(*, warm_up: bool = False) -> TTSService:
 
     _status = "loading"
     try:
-        with measure_stage("tts_load"):
+        with measure_stage("tts_load"), phase(progress, "tts_load"):
             service = TTSService()
         if warm_up:
-            with measure_stage("tts_warmup"):
-                service.warm_up()
+            with measure_stage("tts_warmup"), phase(progress, "tts_warmup"):
+                service.warm_up(progress=progress)
     except Exception as exc:
         _retry_at = monotonic() + INITIALIZATION_RETRY_SECONDS
         _status = "failed"
