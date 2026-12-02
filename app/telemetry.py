@@ -74,6 +74,7 @@ class RequestTelemetry:
         started = perf_counter()
         status = None
         disconnected = False
+        complete = False
 
         async def track_disconnect():
             nonlocal disconnected
@@ -83,11 +84,13 @@ class RequestTelemetry:
             return message
 
         async def add_request_id(message):
-            nonlocal status
+            nonlocal status, complete
             if message["type"] == "http.response.start":
                 status = message["status"]
                 MutableHeaders(scope=message)["X-Request-ID"] = identifier
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                complete = not disconnected
 
         try:
             await self.app(scope, track_disconnect, add_request_id)
@@ -95,9 +98,10 @@ class RequestTelemetry:
             route = getattr(scope.get("route"), "path", "-")
             if status is None:
                 status = 499 if disconnected else 500
+            delivery = "complete" if complete else "client_disconnected" if disconnected else "incomplete"
             logger.info(
-                "request_id=%s stage=http method=%s route=%s status=%s duration_ms=%.1f",
-                identifier, scope["method"], route, status, (perf_counter() - started) * 1000,
+                "request_id=%s stage=http method=%s route=%s status=%s duration_ms=%.1f delivery=%s",
+                identifier, scope["method"], route, status, (perf_counter() - started) * 1000, delivery,
             )
             request_id.reset(token)
 

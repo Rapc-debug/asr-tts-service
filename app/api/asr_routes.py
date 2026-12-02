@@ -8,15 +8,16 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 from time import monotonic, perf_counter
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Literal
 
 import numpy as np
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.api.disconnect import check_client, run_until_disconnect
 from app.asr.jobs import Job, asr_jobs
 from app.inference import inference_slot
 from app.request_limits import MAX_AUDIO_BYTES
@@ -32,6 +33,7 @@ SAMPLE_RATE = 16000
 SHORT_ASR_SAMPLES = 10 * SAMPLE_RATE
 PREPROCESS_SLOTS = int(os.getenv("ASR_PREPROCESS_SLOTS", "2"))
 PREPROCESS_WAIT_SECONDS = float(os.getenv("ASR_PREPROCESS_WAIT_SECONDS", "0.5"))
+DECODE_POLL_SECONDS = 0.1
 if PREPROCESS_SLOTS < 1 or not math.isfinite(PREPROCESS_WAIT_SECONDS) or PREPROCESS_WAIT_SECONDS < 0:
     raise ValueError("ASR needs positive preprocessing capacity and a finite, non-negative wait")
 _preprocessing = BoundedSemaphore(PREPROCESS_SLOTS)
@@ -106,18 +108,19 @@ def _check_asr(speaker_count: int | None):
 
 
 @contextmanager
-def _preprocess_slot(*, timeout: float = PREPROCESS_WAIT_SECONDS, job: Job | None = None):
+def _preprocess_slot(*, timeout: float = PREPROCESS_WAIT_SECONDS, check_waiting: Callable[[], None] | None = None):
     started = perf_counter()
-    if job is None:
+    if check_waiting is None:
         acquired = _preprocessing.acquire(timeout=timeout)
     else:
-        wait_until = min(job.deadline, monotonic() + timeout)
-        acquired = False
-        while not acquired and monotonic() < wait_until:
-            job.check_waiting()
-            acquired = _preprocessing.acquire(timeout=max(0, min(0.1, wait_until - monotonic())))
+        wait_until = monotonic() + timeout
+        while True:
+            check_waiting()
+            acquired = _preprocessing.acquire(timeout=max(0, min(DECODE_POLL_SECONDS, wait_until - monotonic())))
+            if acquired or monotonic() >= wait_until:
+                break
         if not acquired:
-            job.check_waiting()
+            check_waiting()
     if not acquired:
         record_stage("asr_preprocess", started, "timeout" if timeout else "full")
         raise HTTPException(503, "音频预处理繁忙，请稍后重试", headers={"Retry-After": "1"})
@@ -128,19 +131,37 @@ def _preprocess_slot(*, timeout: float = PREPROCESS_WAIT_SECONDS, job: Job | Non
         _preprocessing.release()
 
 
-def _decode(path: Path, audio_format: str, *, timeout: float = 30) -> np.ndarray:
+def _decode(path: Path, audio_format: str, *, check_waiting: Callable[[], None], timeout: float = 30) -> np.ndarray:
     input_options = ["-ar", str(SAMPLE_RATE), "-ac", "1"] if audio_format == "s16le" else []
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+        "-f", audio_format, *input_options, "-i", str(path), "-map", "0:a:0",
+        "-t", str(MAX_AUDIO_SECONDS + 0.05), "-ar", str(SAMPLE_RATE),
+        "-ac", "1", "-f", "s16le", "pipe:1",
+    ]
     try:
         with measure_stage("asr_decode"):
-            decoded = subprocess.run(
-                [
-                    "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-                    "-f", audio_format, *input_options, "-i", str(path), "-map", "0:a:0",
-                    "-t", str(MAX_AUDIO_SECONDS + 0.05), "-ar", str(SAMPLE_RATE),
-                    "-ac", "1", "-f", "s16le", "pipe:1",
-                ],
-                capture_output=True, check=True, timeout=timeout,
-            ).stdout
+            check_waiting()
+            deadline = monotonic() + timeout
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                try:
+                    while True:
+                        check_waiting()
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        try:
+                            decoded, _ = process.communicate(timeout=min(remaining, DECODE_POLL_SECONDS))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    check_waiting()
+                    if process.returncode:
+                        raise subprocess.CalledProcessError(process.returncode, command)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise HTTPException(status_code=400, detail="无法解码音频或解码超时") from exc
     except FileNotFoundError as exc:
@@ -157,7 +178,8 @@ def _decode(path: Path, audio_format: str, *, timeout: float = 30) -> np.ndarray
     return samples
 
 
-def _recognize(samples: np.ndarray, speaker_count: int | None, *, job: Job | None = None) -> ASRResponse:
+def _recognize(samples: np.ndarray, speaker_count: int | None, *, job: Job | None = None,
+               stop: Event | None = None) -> ASRResponse:
     short_asr = job is None and samples.size <= SHORT_ASR_SAMPLES and not worker.health().diarization
     try:
         while True:
@@ -166,9 +188,10 @@ def _recognize(samples: np.ndarray, speaker_count: int | None, *, job: Job | Non
                 worker.wait_until_ready(job.deadline, stop=job.stopped)
             try:
                 with inference_slot(kind="asr", background=job is not None, short_asr=short_asr,
-                                    deadline=job.deadline if job else None, stop=job.stopped if job else None):
+                                    deadline=job.deadline if job else None, stop=job.stopped if job else stop):
                     if job is None:
                         _check_asr(speaker_count)
+                        check_client(stop)
                     else:
                         job.begin_inference()
                     with measure_stage("asr_inference"):
@@ -207,20 +230,26 @@ def _save_upload(file: UploadFile, path: Path):
 
 
 @router.post("/recognize", response_model=ASRResponse, response_model_exclude_none=True)
-def recognize_audio(file: UploadFile = File(...), speaker_count: SpeakerCount = None):
+async def recognize_audio(request: Request, file: UploadFile = File(...), speaker_count: SpeakerCount = None):
+    return await run_until_disconnect(request, _recognize_upload, file, speaker_count)
+
+
+def _recognize_upload(file: UploadFile, speaker_count: int | None, *, stop: Event) -> ASRResponse:
     suffix, audio_format = _validate_upload(file)
     _check_asr(speaker_count)
-    with _preprocess_slot(), TemporaryDirectory(prefix="asr_") as directory:
+    check_waiting = partial(check_client, stop)
+    with _preprocess_slot(check_waiting=check_waiting), TemporaryDirectory(prefix="asr_") as directory:
+        check_waiting()
         path = Path(directory) / f"audio{suffix}"
         _save_upload(file, path)
-        samples = _decode(path, audio_format)
-    return _recognize(samples, speaker_count)
+        samples = _decode(path, audio_format, check_waiting=check_waiting)
+    return _recognize(samples, speaker_count, stop=stop)
 
 
 def _run_job(path: Path, audio_format: str, speaker_count: int | None, job: Job) -> dict:
-    with _preprocess_slot(timeout=30, job=job):
-        job.check_waiting()
-        samples = _decode(path, audio_format, timeout=max(0.001, min(30, job.deadline - monotonic())))
+    with _preprocess_slot(timeout=min(30, job.deadline - monotonic()), check_waiting=job.check_waiting):
+        samples = _decode(path, audio_format, check_waiting=job.check_waiting,
+                          timeout=max(0.001, min(30, job.deadline - monotonic())))
     return _recognize(samples, speaker_count, job=job).model_dump(exclude_none=True)
 
 
@@ -258,7 +287,11 @@ def cancel_job(job_id: str):
 
 
 @router.post("/recognize/path", response_model=ASRResponse, response_model_exclude_none=True)
-def recognize_by_path(audio_path: str, speaker_count: SpeakerCount = None):
+async def recognize_by_path(request: Request, audio_path: str, speaker_count: SpeakerCount = None):
+    return await run_until_disconnect(request, _recognize_path, audio_path, speaker_count)
+
+
+def _recognize_path(audio_path: str, speaker_count: int | None, *, stop: Event) -> ASRResponse:
     """Recognize an audio file under the configured audio directory."""
     try:
         path = (AUDIO_DIR / audio_path).resolve()
@@ -273,6 +306,7 @@ def recognize_by_path(audio_path: str, speaker_count: SpeakerCount = None):
         raise HTTPException(status_code=413, detail=f"音频文件不得超过 {MAX_AUDIO_BYTES} 字节")
 
     _check_asr(speaker_count)
-    with _preprocess_slot():
-        samples = _decode(path, audio_format)
-    return _recognize(samples, speaker_count)
+    check_waiting = partial(check_client, stop)
+    with _preprocess_slot(check_waiting=check_waiting):
+        samples = _decode(path, audio_format, check_waiting=check_waiting)
+    return _recognize(samples, speaker_count, stop=stop)

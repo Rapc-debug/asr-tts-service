@@ -13,7 +13,7 @@ from array import array
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from pathlib import Path
 from statistics import median
 from threading import Barrier, Condition, Thread
@@ -101,6 +101,12 @@ class JobIncomplete(RuntimeError):
         self.outcome = "job_poll_timeout" if state["status"] in ("queued", "running") else "job_failed"
 
 
+class IncompleteResponse(RuntimeError):
+    def __init__(self, status, headers, elapsed, first_audio):
+        super().__init__(f"HTTP {status} response ended before the full body was received")
+        self.response = (status, headers, b"", elapsed, first_audio)
+
+
 def upload(data):
     return (
         f"--{BOUNDARY}\r\n"
@@ -137,10 +143,14 @@ def request(port, path, payload=None, mime=None, *, audio=False):
     try:
         client.request("GET" if payload is None else "POST", path, payload, {"Content-Type": mime} if mime else {})
         response = client.getresponse()
-        first = response.read1(1024) if audio and response.status == 200 else b""
-        first_ms = (perf_counter() - started) * 1000 if first else None
-        body = first + response.read()
         headers = {name.lower(): value for name, value in response.getheaders()}
+        first_ms = None
+        try:
+            first = response.read1(1024) if audio and response.status == 200 else b""
+            first_ms = (perf_counter() - started) * 1000 if first else None
+            body = first + response.read()
+        except (IncompleteRead, ConnectionError, TimeoutError) as exc:
+            raise IncompleteResponse(response.status, headers, (perf_counter() - started) * 1000, first_ms) from exc
         return response.status, headers, body, (perf_counter() - started) * 1000, first_ms
     finally:
         client.close()
@@ -188,21 +198,28 @@ def wait_for_job(port, submitted):
 def exercise_request(port, stages, item, *, listening_file=None):
     label, path, payload, mime = item
     started = perf_counter()
-    response = request(port, path, payload, mime, audio=path in (WAV, STREAM))
+    try:
+        response = request(port, path, payload, mime, audio=path in (WAV, STREAM))
+    except IncompleteResponse as exc:
+        response = exc.response
+        outcome = "incomplete_response"
+    else:
+        outcome = str(response[0])
     status, headers, body, elapsed, first = response
-    outcome = str(status)
     submit_ms = None
     audio = {}
-    if path == JOBS and status == 202:
+    if path == JOBS and outcome == "202":
         submit_ms = round(elapsed, 1)
         try:
             wait_for_job(port, response)
         except JobIncomplete as exc:
             outcome = exc.outcome
+        except IncompleteResponse:
+            outcome = "incomplete_response"
         else:
             outcome = "job_succeeded"
         elapsed = (perf_counter() - started) * 1000
-    if status == 200:
+    if outcome == "200":
         if path == WAV:
             check_wav(body)
         elif path == STREAM:
@@ -219,7 +236,7 @@ def exercise_request(port, stages, item, *, listening_file=None):
             raise RuntimeError(f"Empty transcript for {label}")
     identifier = headers.get("x-request-id")
     measurements = stages.get(identifier)
-    if status == 503:
+    if outcome == "503":
         for stage in ("asr_preprocess", "queue"):
             if stage in measurements and measurements[stage]["outcome"] in ("full", "timeout"):
                 outcome = f"{stage}_{measurements[stage]['outcome']}"
@@ -331,10 +348,10 @@ def compare_wav_segmentation(args, port, stages):
                     short = pool.submit(exercise_request, port, stages, short_request)
                     background = pool.submit(exercise_request, port, stages, job_request)
                     wav_result = wav.result()
-                    if wav_result["status"] != 200 or wav_result["request_id"] != identifier:
+                    if wav_result["request_id"] != identifier:
                         raise RuntimeError("The WAV comparison did not receive the expected complete response")
                     wav_result["segments"] = stages.count_wav_segments(identifier)
-                    if settings[name]["segmented"] and wav_result["segments"] < 2:
+                    if wav_result["outcome"] == "200" and settings[name]["segmented"] and wav_result["segments"] < 2:
                         raise RuntimeError("The selected text did not split; supply a longer text with punctuation")
                     for row in (wav_result, short.result(), background.result()):
                         row.update(profile=name, round=index + 1)
@@ -370,16 +387,20 @@ def compare_flow_steps(args):
                             label = "AB"[(sample + variant + index) % 2]
                             filename = listening / f"{sample:02d}-{index + 1:02d}-{label}.wav"
                         row = exercise_request(port, stages, item, listening_file=filename)
-                        if row["status"] != 200:
-                            raise RuntimeError(f"Streaming TTS flow comparison returned HTTP {row['status']}")
                         row.update(profile=name, round=index + 1, sample=sample)
                         profile_rows.append(row)
                 if listening is not None:
                     for row in profile_rows:
+                        if "file" not in row:
+                            continue
                         wav = (listening / row["file"]).read_bytes()
-                        recognition = request(port, ASR, upload(wav), MULTIPART)
-                        row["asr_status"] = recognition[0]
-                        row["transcript"] = checked_json(recognition).get("text", "") if recognition[0] == 200 else ""
+                        try:
+                            recognition = request(port, ASR, upload(wav), MULTIPART)
+                        except IncompleteResponse as exc:
+                            row.update(asr_status=exc.response[0], transcript="", asr_outcome="incomplete_response")
+                        else:
+                            row["asr_status"] = recognition[0]
+                            row["transcript"] = checked_json(recognition).get("text", "") if recognition[0] == 200 else ""
             outcomes.extend(profile_rows)
     finally:
         if original is None:
@@ -389,17 +410,18 @@ def compare_flow_steps(args):
     report = comparison_report("stream_flow_steps", args, settings, outcomes)
     report["prompt_lengths"] = list(map(len, prompts))
     if listening is not None:
-        manifest = [
-            {"sample": sample, "text": text, "pairs": [
-                [f"{sample:02d}-{index + 1:02d}-{label}.wav" for label in "AB"] for index in range(args.rounds)
-            ]}
-            for sample, text in enumerate(prompts, 1)
-        ]
-        key = [
-            {"file": row["file"], "steps": settings[row["profile"]]["flow_steps"],
-             "asr_status": row["asr_status"], "transcript": row["transcript"]}
-            for row in outcomes
-        ]
+        manifest = [{"sample": sample, "text": text, "pairs": []} for sample, text in enumerate(prompts, 1)]
+        key = []
+        files = {row["file"] for row in outcomes if "file" in row}
+        for item in manifest:
+            for index in range(1, args.rounds + 1):
+                pair = [f"{item['sample']:02d}-{index:02d}-{label}.wav" for label in "AB"]
+                if files.issuperset(pair):
+                    item["pairs"].append(pair)
+        for row in outcomes:
+            if "file" in row:
+                key.append({"file": row["file"], "steps": settings[row["profile"]]["flow_steps"],
+                            "asr_status": row["asr_status"], "transcript": row["transcript"]})
         (listening / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (listening / "answer-key.json").write_text(json.dumps(key, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
@@ -483,7 +505,12 @@ def run(args, port, stages):
             for name, _, settings in profiles
         }
     if args.extended:
-        report["extended"] = extended_checks(port, long)
+        try:
+            report["extended"] = extended_checks(port, long)
+        except IncompleteResponse as exc:
+            status, headers, _, elapsed, _ = exc.response
+            report["extended"] = {"status": status, "outcome": "incomplete_response",
+                                  "request_id": headers.get("x-request-id"), "ms": round(elapsed, 1)}
     return report
 
 
@@ -594,9 +621,14 @@ def main():
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(encoded + "\n", encoding="utf-8")
     print(encoded, flush=True)
-    if any(entry["status"] not in (200, 202, 503) or entry["outcome"] in ("job_failed", "job_poll_timeout")
-           for entry in report["results"]):
-        raise RuntimeError("The benchmark returned an unexpected HTTP status or an incomplete ASR job")
+    failed = {"incomplete_response", "job_failed", "job_poll_timeout"}
+    if (report.get("extended", {}).get("outcome") in failed or any(
+        entry["status"] not in (200, 202, 503) or entry["outcome"] in failed or entry.get("asr_outcome") in failed
+        or (args.compare_stream_flow_steps and entry["outcome"] != "200")
+        or (args.compare_wav_segmentation and entry["route"] == "wav" and entry["outcome"] != "200")
+        for entry in report["results"]
+    )):
+        raise RuntimeError("The benchmark recorded an unsuccessful request; see the JSON report")
 
 
 if __name__ == "__main__":

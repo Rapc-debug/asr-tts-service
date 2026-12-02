@@ -8,8 +8,10 @@ _CODE_CHARACTERS = "A-Za-zＡ-Ｚａ-ｚ0-9０-９"
 _IDENTIFIER = re.compile(
     r'(?P<prefix>(?:验证码|校验码|短信码|动态码|订单号|工单号|运单号|序列号|参考号|编号)'
     r'\s*(?:(?:是|为)\s*)?(?:[:：]\s*)?(?:[#＃]\s*)?(?:[（(【\[“「"]\s*)?)'
+    # A thousands separator follows a group of at most three leading digits.
+    r'(?![0-9０-９]{1,3}[,，][0-9０-９]{3}(?!\d))'
     rf'(?P<value>[{_CODE_CHARACTERS}]+(?:[-－_＿][{_CODE_CHARACTERS}]+)*)'
-    rf'(?![{_CODE_CHARACTERS}]|[-－_＿][{_CODE_CHARACTERS}]|[.．]\d|[,，]\d{{3}}(?!\d)|\s*[％%元年月日点时分秒])'
+    rf'(?![{_CODE_CHARACTERS}]|[-－_＿][{_CODE_CHARACTERS}]|[.．]\d|\s*[％%元年月日点时分秒])'
 )
 _DIGIT_NAMES = str.maketrans("0123456789", "零一二三四五六七八九")
 

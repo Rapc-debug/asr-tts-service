@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from app.api.disconnect import check_client, run_until_disconnect
 from app.inference import inference_slot
 from app.telemetry import measure_stage, record_duration, record_stage
 from app.tts.service import (
@@ -149,11 +150,6 @@ def _join_wav(parts: list[bytes]) -> bytes:
     return output.getvalue()
 
 
-def _check_wav_client(stop: Event | None):
-    if stop is not None and stop.is_set():
-        raise HTTPException(status_code=499, detail="客户端已断开")
-
-
 def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None = None) -> dict:
     text, speaker = _validate_request(request)
     arguments = {"text": text, "speaker": speaker, "speed": request.speed, "include_audio": include_audio}
@@ -162,24 +158,24 @@ def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None 
                 and not ("<|" in text and "|>" in text)):
             parts = []
             with inference_slot(kind="tts", resumable=True, stop=stop) as checkpoint:
-                _check_wav_client(stop)
+                check_client(stop)
                 deadline = monotonic() + worker.execution_seconds
                 segments = worker.call("tts_prepare", text=text, deadline=deadline, stop=stop)
                 for index, segment in enumerate(segments):
-                    _check_wav_client(stop)
+                    check_client(stop)
                     if index and not checkpoint(deadline):
-                        _check_wav_client(stop)
+                        check_client(stop)
                         raise WorkerRequestTimeout("WAV expired while waiting to resume")
-                    _check_wav_client(stop)
+                    check_client(stop)
                     parts.append(_call_synthesis(
                         **{**arguments, "text": segment}, prepared=True, deadline=deadline, stop=stop,
                         reset_tts_timeouts=index == len(segments) - 1,
                     )["audio"])
-            _check_wav_client(stop)
+            check_client(stop)
             return {"audio": _join_wav(parts)}
         with inference_slot(kind="tts", stop=stop):
-            _check_wav_client(stop)
-            return _call_synthesis(**arguments, stop=stop)
+            check_client(stop)
+            return _call_synthesis(**arguments, stop=stop if include_audio else None)
 
 
 def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):
@@ -212,6 +208,7 @@ class PCMResponse(StreamingResponse):
     async def __call__(self, scope, receive, send):
         output, pending = create_memory_object_stream(STREAM_BUFFER_CHUNKS)
         producer_error = None
+        delivery_outcome = None
 
         def produce():
             nonlocal producer_error
@@ -237,12 +234,16 @@ class PCMResponse(StreamingResponse):
                 raise StreamDeliveryError("client_timeout") from exc
 
         async def watch_disconnect():
+            nonlocal delivery_outcome
             await self.listen_for_disconnect(receive)
             if self.disconnected is not None:
                 self.disconnected.set()
+            if delivery_outcome is None:
+                delivery_outcome = "client_disconnect"
             group.cancel_scope.cancel()
 
         error = None
+        headers_sent = False
         started = perf_counter()
         async with create_task_group() as group:
             group.start_soon(run_in_threadpool, produce)
@@ -256,6 +257,7 @@ class PCMResponse(StreamingResponse):
                     self.headers["X-Audio-Sample-Rate"] = str(sample_rate)
                     started = perf_counter()
                     await write({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+                    headers_sent = True
                     await write({"type": "http.response.body", "body": first_chunk, "more_body": True})
                     async for _, pcm in pending:
                         await write({"type": "http.response.body", "body": pcm, "more_body": True})
@@ -264,13 +266,18 @@ class PCMResponse(StreamingResponse):
                     if producer_error is not None:
                         raise producer_error
                     await write({"type": "http.response.body", "body": b"", "more_body": False})
-                    record_stage("tts_stream_delivery", started)
+                    if delivery_outcome is None:
+                        delivery_outcome = "ok"
             except Exception as exc:
                 # Raise outside the task group so pre-header HTTP errors keep their status codes.
                 error = exc
                 if isinstance(exc, StreamDeliveryError):
-                    record_stage("tts_stream_delivery", started, str(exc))
+                    delivery_outcome = str(exc)
+                elif headers_sent:
+                    delivery_outcome = type(exc).__name__
             finally:
+                if delivery_outcome is not None:
+                    record_stage("tts_stream_delivery", started, delivery_outcome)
                 if self.disconnected is not None:
                     self.disconnected.set()
                 group.cancel_scope.cancel()
@@ -279,8 +286,8 @@ class PCMResponse(StreamingResponse):
 
 
 @router.post("/synthesize", response_model=TTSResponse)
-def synthesize_speech(request: TTSRequest):
-    result = _synthesize(request, include_audio=False)
+async def synthesize_speech(request: TTSRequest, connection: Request):
+    result = await run_until_disconnect(connection, _synthesize, request, include_audio=False)
     return TTSResponse(
         success=True, message="语音合成完成",
         text=result["text"], speaker=result["speaker"], speed=result["speed"],
@@ -289,26 +296,7 @@ def synthesize_speech(request: TTSRequest):
 
 @router.post("/synthesize/audio")
 async def synthesize_audio(request: TTSRequest, connection: Request):
-    disconnected = Event()
-
-    async def watch_disconnect():
-        while (await connection.receive())["type"] != "http.disconnect":
-            pass
-        disconnected.set()
-
-    error = None
-    async with create_task_group() as group:
-        group.start_soon(watch_disconnect)
-        try:
-            result = await run_in_threadpool(_synthesize, request, include_audio=True, stop=disconnected)
-        except Exception as exc:
-            error = exc
-        finally:
-            group.cancel_scope.cancel()
-    if disconnected.is_set():
-        return Response(status_code=499)
-    if error is not None:
-        raise error
+    result = await run_until_disconnect(connection, _synthesize, request, include_audio=True)
     return Response(
         result["audio"], media_type="audio/wav",
         headers={"Content-Disposition": "attachment; filename=tts_output.wav"},

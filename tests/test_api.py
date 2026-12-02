@@ -2,17 +2,17 @@ import io
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import BoundedSemaphore, Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import anyio
 import torch
-from fastapi import Request
+from fastapi import HTTPException, Request, UploadFile
 from fastapi.testclient import TestClient
 
 from app import request_limits
@@ -27,6 +27,14 @@ from app.worker import (
     InferenceWorker, ModelFailure, WorkerHealth, WorkerRequestCanceled, WorkerRequestTimeout, WorkerTimeout,
     WorkerUnavailable,
 )
+
+
+def fake_ffmpeg(pcm=b"\x01\x00"):
+    process = MagicMock(returncode=0)
+    process.__enter__.return_value = process
+    process.poll.return_value = 0
+    process.communicate.return_value = (pcm, None)
+    return process
 
 
 class ASRTests(TestCase):
@@ -58,16 +66,19 @@ class ASRTests(TestCase):
         model.health.return_value = WorkerHealth(state="ready")
         model.call.return_value = {"text": "转写", "sentences": []}
         decoding, resume = Event(), Event()
+        process = fake_ffmpeg()
 
         def decode(*args, **kwargs):
             decoding.set()
             if not resume.wait(3):
                 raise RuntimeError("GPU slot was blocked by the decoder")
-            return SimpleNamespace(stdout=b"\x01\x00")
+            return b"\x01\x00", None
+
+        process.communicate.side_effect = decode
 
         with (
             patch("app.main.worker", model), patch.object(asr_routes, "worker", model),
-            patch.object(asr_routes.subprocess, "run", side_effect=decode), TestClient(app) as client,
+            patch.object(asr_routes.subprocess, "Popen", return_value=process), TestClient(app) as client,
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
             future = executor.submit(client.post, "/api/v1/asr/recognize", files={"file": ("sample.wav", b"test")})
@@ -78,6 +89,79 @@ class ASRTests(TestCase):
             finally:
                 resume.set()
             self.assertEqual(future.result(3).status_code, 200)
+
+    def test_synchronous_asr_disconnect_releases_queue_without_dispatch(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=5)
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready")
+
+        async def receive():
+            while True:
+                with queue._ready:
+                    if queue._waiting:
+                        return {"type": "http.disconnect"}
+                await anyio.sleep(0.01)
+
+        async def exchange(route, parameters):
+            with queue.slot(), anyio.fail_after(2):
+                with self.assertRaises(HTTPException) as canceled:
+                    await route(Request({"type": "http"}, receive), speaker_count=None, **parameters)
+                self.assertEqual(canceled.exception.status_code, 499)
+                self.assertFalse(queue._waiting)
+                model.call.assert_not_called()
+
+        with TemporaryDirectory() as directory:
+            sample = Path(directory) / "sample.wav"
+            sample.write_bytes(b"test")
+            with (
+                patch.multiple(asr_routes, worker=model, inference_slot=queue.slot, AUDIO_DIR=sample.parent.resolve()),
+                patch.object(asr_routes.subprocess, "Popen", return_value=fake_ffmpeg()),
+            ):
+                upload = UploadFile(io.BytesIO(b"test"), filename="sample.wav")
+                anyio.run(exchange, asr_routes.recognize_audio, {"file": upload})
+                anyio.run(exchange, asr_routes.recognize_by_path, {"audio_path": "sample.wav"})
+
+    def test_disconnect_kills_and_reaps_the_decoder_before_releasing_its_slot(self):
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready")
+        decoding, killed = Event(), Event()
+        slot = BoundedSemaphore(1)
+        process = fake_ffmpeg()
+        process.poll.side_effect = lambda: -9 if killed.is_set() else None
+        process.kill.side_effect = killed.set
+
+        def communicate(*, timeout=None):
+            if timeout is None:
+                self.assertEqual(process.poll(), -9)
+                self.assertFalse(slot.acquire(blocking=False))
+                return b"", None
+            decoding.set()
+            sleep(timeout)
+            raise TimeoutExpired("ffmpeg", timeout)
+
+        async def receive():
+            while not decoding.is_set():
+                await anyio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def exchange():
+            upload = UploadFile(io.BytesIO(b"test"), filename="sample.wav")
+            with anyio.fail_after(2), self.assertRaises(HTTPException) as canceled:
+                await asr_routes.recognize_audio(Request({"type": "http"}, receive), upload, None)
+            self.assertEqual(canceled.exception.status_code, 499)
+
+        process.communicate.side_effect = communicate
+        with (
+            patch.multiple(asr_routes, worker=model, _preprocessing=slot),
+            patch.object(asr_routes.subprocess, "Popen", return_value=process) as launch,
+        ):
+            anyio.run(exchange)
+        process.kill.assert_called_once_with()
+        process.communicate.assert_called_with()
+        command = launch.call_args.args[0]
+        self.assertFalse(Path(command[command.index("-i") + 1]).exists())
+        self.assertTrue(slot.acquire(blocking=False))
+        model.call.assert_not_called()
 
     def test_async_job_admission_polling_and_failure(self):
         jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=900)
@@ -104,10 +188,11 @@ class ASRTests(TestCase):
 
         model.call.side_effect = infer
         files = {"file": ("test.wav", b"test")}
+        process = fake_ffmpeg()
         with (
             patch("app.main.worker", model), patch("app.main.asr_jobs", jobs),
             patch.multiple(asr_routes, worker=model, asr_jobs=jobs),
-            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=b"\x01\x00")) as decode,
+            patch.object(asr_routes.subprocess, "Popen", return_value=process),
             TestClient(app) as client,
         ):
             accepted = client.post("/api/v1/asr/jobs", files=files)
@@ -122,7 +207,7 @@ class ASRTests(TestCase):
                 resume.set()
             self.assertEqual(poll(client, url)["result"]["text"], "转写")
 
-            decode.side_effect = CalledProcessError(1, "ffmpeg")
+            process.returncode = 1
             rejected_audio = client.post("/api/v1/asr/jobs", files=files)
             self.assertEqual(rejected_audio.status_code, 202)
             failed = poll(client, rejected_audio.headers["location"])
@@ -157,7 +242,7 @@ class ASRTests(TestCase):
             patch.object(runtime, "wait_until_ready", side_effect=wait_until_ready),
             patch.object(runtime, "call", side_effect=infer) as call,
             patch.multiple(asr_routes, worker=runtime, asr_jobs=jobs),
-            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=bytes(2))),
+            patch.object(asr_routes.subprocess, "Popen", return_value=fake_ffmpeg(bytes(2))),
             TestClient(app) as client,
         ):
             first = client.post("/api/v1/asr/jobs", files=files)
@@ -198,7 +283,7 @@ class ASRTests(TestCase):
         with (
             patch("app.main.worker", model), patch("app.main.asr_jobs", jobs),
             patch.multiple(asr_routes, worker=model, asr_jobs=jobs),
-            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=bytes(2))),
+            patch.object(asr_routes.subprocess, "Popen", return_value=fake_ffmpeg(bytes(2))),
             TestClient(app) as client,
         ):
             files = {"file": ("sample.wav", b"sample")}
@@ -289,7 +374,7 @@ class ASRTests(TestCase):
         with (
             patch("app.main.worker", model),
             patch.object(asr_routes, "worker", model),
-            patch.object(asr_routes.subprocess, "run", return_value=SimpleNamespace(stdout=b"\x01\x00")),
+            patch.object(asr_routes.subprocess, "Popen", return_value=fake_ffmpeg()),
             TestClient(app) as client,
         ):
             with self.assertLogs("uvicorn.error.service") as captured:
@@ -333,7 +418,6 @@ class ASRTests(TestCase):
 class TTSTests(TestCase):
     def test_disconnected_segmented_wav_skips_the_remaining_audio(self):
         first_started = Event()
-        disconnected = Event()
         model = Mock(execution_seconds=120)
         model.tts_retry_after.return_value = 0
         reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
@@ -342,9 +426,8 @@ class TTSTests(TestCase):
             if operation == "tts_prepare":
                 return ["第一段。", "第二段。"]
             self.assertEqual(arguments["text"], "第一段。")
-            self.assertIs(arguments["stop"], disconnected)
             first_started.set()
-            self.assertTrue(disconnected.wait(2))
+            self.assertTrue(arguments["stop"].wait(2))
             raise WorkerRequestCanceled
 
         async def receive():
@@ -362,16 +445,15 @@ class TTSTests(TestCase):
         with (
             patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, TTS_WAV_SEGMENTED=True, worker=model),
             patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
-            patch.object(tts_routes, "Event", return_value=disconnected),
+            self.assertRaises(HTTPException) as canceled,
         ):
-            response = anyio.run(exchange)
-        self.assertEqual(response.status_code, 499)
-        self.assertEqual(response.body, b"")
+            anyio.run(exchange)
+        self.assertEqual(canceled.exception.status_code, 499)
         self.assertEqual(model.call.call_count, 2)
         with inference_slot():
             pass
 
-    def test_wav_disconnect_removes_waiting_request_before_model_admission(self):
+    def test_blocking_tts_disconnect_removes_waiting_request_before_model_admission(self):
         queue = InferenceQueue(max_waiters=1, wait_seconds=5)
         model = Mock()
         model.tts_retry_after.return_value = 0
@@ -384,19 +466,19 @@ class TTSTests(TestCase):
                         return {"type": "http.disconnect"}
                 await anyio.sleep(0.01)
 
-        async def exchange():
+        async def exchange(route):
             with queue.slot(), anyio.fail_after(2):
-                response = await tts_routes.synthesize_audio(
-                    tts_routes.TTSRequest(text="你好"), Request({"type": "http"}, receive),
-                )
-                self.assertEqual(response.status_code, 499)
+                with self.assertRaises(HTTPException) as canceled:
+                    await route(tts_routes.TTSRequest(text="你好"), Request({"type": "http"}, receive))
+                self.assertEqual(canceled.exception.status_code, 499)
                 self.assertFalse(queue._waiting)
 
         with (
             patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, worker=model, inference_slot=queue.slot),
             patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
         ):
-            anyio.run(exchange)
+            anyio.run(exchange, tts_routes.synthesize_audio)
+            anyio.run(exchange, tts_routes.synthesize_speech)
         model.call.assert_not_called()
 
     def test_segmented_wav_preserves_sample_order_format_and_speed(self):
@@ -445,7 +527,8 @@ class TTSTests(TestCase):
 
         with self.assertLogs("uvicorn.error.service") as captured:
             anyio.run(RequestTelemetry(abandoned), {"type": "http", "method": "POST"}, receive, send)
-        self.assertTrue(any("stage=http method=POST" in line and "status=499" in line for line in captured.output))
+        self.assertTrue(any("stage=http method=POST" in line and "status=499" in line
+                            and "delivery=client_disconnected" in line for line in captured.output))
 
     def test_wav_timeout_after_a_safe_stop_asks_the_client_to_shorten_the_text(self):
         model = Mock()
@@ -567,11 +650,14 @@ class TTSTests(TestCase):
         ):
             documented = client.get("/openapi.json").json()["paths"][route]["post"]["responses"]["200"]
             self.assertIn("application/octet-stream", documented["content"])
-            response = client.post(route, json={"text": "你好"})
+            with self.assertLogs("uvicorn.error.service") as captured:
+                response = client.post(route, json={"text": "你好"})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["x-audio-format"], "s16le")
             self.assertEqual(response.headers["x-audio-sample-rate"], "24000")
             self.assertEqual(response.content, b"\x01\x00\x02\x00")
+            self.assertTrue(any("stage=http " in line and "status=200" in line and "delivery=complete" in line
+                                for line in captured.output))
             self.assertEqual(client.post(route, json={"text": "你好", "speed": 1.1}).status_code, 400)
             model.stream.side_effect = ModelFailure("TokenGenerationError")
             failed = client.post(route, json={"text": "你好"})
@@ -595,7 +681,7 @@ class TTSTests(TestCase):
 
             response = tts_routes.PCMResponse(tts_routes._stream_pcm("test", "demo"))
             with anyio.fail_after(2):
-                await response({"type": "http"}, anyio.sleep_forever, send)
+                await RequestTelemetry(response)({"type": "http", "method": "POST"}, anyio.sleep_forever, send)
 
         with (patch.object(tts_routes, "worker", model),
               self.assertLogs("uvicorn.error.service") as captured,
@@ -606,6 +692,8 @@ class TTSTests(TestCase):
         self.assertTrue(messages[1]["more_body"])
         self.assertEqual(len(messages), 2)
         self.assertTrue(any("stage=tts_stream_delivery" in line and "outcome=model_http_500" in line
+                            for line in captured.output))
+        self.assertTrue(any("stage=http " in line and "status=200" in line and "delivery=incomplete" in line
                             for line in captured.output))
         with inference_slot():
             pass  # The TTS failure released the shared slot.
@@ -634,10 +722,16 @@ class TTSTests(TestCase):
                     await anyio.sleep_forever()
 
             with anyio.fail_after(2):
-                await tts_routes.PCMResponse(chunks())({"type": "http"}, receive, send)
+                response = RequestTelemetry(tts_routes.PCMResponse(chunks()))
+                await response({"type": "http", "method": "POST"}, receive, send)
 
-        anyio.run(exchange)
+        with self.assertLogs("uvicorn.error.service") as captured:
+            anyio.run(exchange)
         self.assertTrue(released.is_set())
+        self.assertTrue(any("stage=tts_stream_delivery" in line and "outcome=client_disconnect" in line
+                            for line in captured.output))
+        self.assertTrue(any("stage=http " in line and "status=200" in line and "delivery=client_disconnected" in line
+                            for line in captured.output))
 
     def test_stream_disconnect_removes_its_waiter_before_model_admission(self):
         queue = InferenceQueue(max_waiters=1, wait_seconds=5)

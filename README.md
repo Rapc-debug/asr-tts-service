@@ -237,6 +237,8 @@ ASR 的文件复制与 FFmpeg 解码占用独立的 CPU 预处理槽，默认可
 
 同步和流式接口使用前台队列，默认最多 3 个等待名额，每个最多等待 8 秒。预处理繁忙、推理队列已满或等待超时时响应 HTTP 503，并返回 `Retry-After: 1`。需要在 6 秒后更早返回繁忙时，可设 `INFERENCE_WAIT_SECONDS=6`。将同步等待时间或长度设为 0 可以关闭同步排队。GPU 部署使用一个 Uvicorn worker。
 
+同步 ASR 和仅返回合成信息的 TTS 请求在排队时收到客户端断开通知，会释放排队名额。同步 ASR 在解码中断开，或后台转写在解码时被取消或到达等待截止，会停止对应的 FFmpeg 进程并释放预处理槽。已进入模型的识别继续执行至完成或超时。
+
 模型运行在独立的子进程中。推理默认最多执行 120 秒，超时请求返回 HTTP 504。整段 WAV 合成接近截止时会尝试在 token 生成或声学转换前的安全边界退出，成功退出后原进程可继续处理请求。超过硬截止时，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
 
 实时对话部署可设置 `INFERENCE_INTERACTIVE_GRACE_SECONDS=0.12`。空闲时，新来的 TTS 可短暂等待尚在解码的短 ASR。队列中，流式合成可以有条件地优先于已等待的整段合成，连续最多一次。已经开始的推理会继续执行。异步转写与实时对话同时运行时，可将 `INFERENCE_FOREGROUND_BURST` 设为 1，让已在等待的后台任务更早获得推理槽。整段合成可以单独增加等待时限，流式合成和同步 ASR 继续使用 `INFERENCE_WAIT_SECONDS`。
@@ -261,6 +263,8 @@ $env:INFERENCE_FULL_TTS_WAIT_SECONDS = "36"
 `GET /api/v1/tts/ready` 在 TTS 就绪时返回 HTTP 200 和 `{"status":"ready"}`。依赖缺失、尚未加载、正在加载、初始化失败、进程恢复或冷却时返回 HTTP 503，并提供对应状态 `disabled`、`cold`、`loading`、`failed`、`recovering` 或 `cooldown`。就绪检查不加载模型，也不占推理槽。
 
 响应头 `X-Request-ID` 可用于查找同一次请求的日志。服务会记录 HTTP 总耗时、排队耗时、音频解码、模型推理、流式 TTS 首块耗时和错误类型。非流式 TTS 还会记录模型就绪开销、模型生成、WAV 编码和进程间传输开销。后台转写沿用提交请求的 ID。项目启动命令使用路由模板记录 HTTP 日志，CosyVoice 的合成文本日志已过滤。
+
+HTTP 日志的 `delivery=complete` 表示服务端已写完响应，`delivery=incomplete` 表示响应未写完，`delivery=client_disconnected` 表示服务端收到客户端断开通知。统计流式 TTS 的完整响应时同时检查 `status=200` 和 `delivery=complete`。可按请求 ID 查找 `tts_stream_delivery` 中的具体中断原因。
 
 TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `phase` 标记模型加载、语音 token 生成、声学特征转换、声码器或音频编码。发生执行超时时，`model_timeout` 记录仍在进行的阶段、最后一条进度及距该进度的时间。CUDA 环境中若有 `nvidia-smi`，临近执行截止和触发超时时会异步采集整张 GPU 的显存使用与利用率。用 `trigger=before_deadline` 查看恢复前的采样。`trigger=at_timeout` 的采样可能与模型恢复重叠。进度日志按请求 ID 关联，只记录阶段与异常类型。
 
@@ -346,6 +350,8 @@ GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并
 ```
 
 批量试听可用 `--tts-text-file` 提供 UTF-8 文本，每行一条。加上 `--listening-dir` 后，脚本保存 A/B WAV、样本清单和单独的答案文件，并用本机 ASR 回转写。试听时先打开 `manifest.json` 看原文和文件名，再用 `answer-key.json` 查看步数。回转写可以辅助发现读音差异，音色与语调仍需试听判断。
+
+测量中的截断响应会记为 `incomplete_response`。脚本保留已测结果，写完 JSON 报告后以非零状态退出。试听清单只列出两份音频都完整的样本对。
 
 ```powershell
 .\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py --compare-stream-flow-steps 10 8 --tts-text-file .\texts.txt --listening-dir .\tmp\listening-10-8 --rounds 1 --report .\tmp\quality-10-8.json
