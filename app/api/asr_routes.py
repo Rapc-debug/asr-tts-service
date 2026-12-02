@@ -280,6 +280,7 @@ def _run_job(path: Path, audio_format: str, speaker_count: int | None, job: Job)
     with _preprocess_slot(timeout=min(30, job.deadline - monotonic()), check_waiting=job.check_waiting):
         samples = _decode(path, audio_format, check_waiting=job.check_waiting,
                           timeout=max(0.001, min(30, job.deadline - monotonic())))
+    job.release_audio()
     return _recognize(samples, speaker_count, job=job).model_dump(exclude_none=True)
 
 

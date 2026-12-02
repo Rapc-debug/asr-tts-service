@@ -3,14 +3,15 @@
 import logging
 import math
 import os
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from functools import partial
+from queue import SimpleQueue
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Callable
 from uuid import uuid4
 
@@ -28,16 +29,23 @@ def _expired():
 @dataclass(eq=False)
 class Job:
     identifier: str
-    directory: TemporaryDirectory
+    directory: TemporaryDirectory | None
     run: Callable[["Job"], dict]
     context: Context
     deadline: float
+    _cleanup_queue: SimpleQueue
     status: str = "queued"
     result: dict | None = None
     error: dict | None = None
     stopped: Event = field(default_factory=Event)
     _lock: Lock = field(default_factory=Lock)
     _dispatched: bool = False
+
+    def release_audio(self):
+        """Called by the owner after decoding, or when the job cannot run."""
+        if self.directory is not None:
+            self._cleanup_queue.put((self.identifier, self.directory))
+            self.directory = None
 
     def check_waiting(self):
         if self.stopped.is_set() or monotonic() >= self.deadline:
@@ -71,18 +79,26 @@ class ASRJobs:
         self.result_ttl = result_ttl
         self.wait_seconds = wait_seconds
         self._ready = Condition()
+        self._lifecycle = Lock()
         self._started = False
         self._threads = ()
         self._jobs: dict[str, Job] = {}
         self._queued: deque[Job] = deque()
         self._active: Job | None = None
-        self._finished = deque()
+        self._finished = OrderedDict()
         self._pending = 0
         self._reservations: set[str] = set()
+        self._cleanup_queue = SimpleQueue()
+        self._cleaner = None
+        self._owned_directories = 0
 
     def start(self):
-        with self._ready:
+        with self._lifecycle, self._ready:
+            if self._started:
+                return
             self._started = True
+            self._cleaner = Thread(target=self._clean_audio, name="asr-audio-cleanup", daemon=True)
+            self._cleaner.start()
             self._threads = (
                 Thread(target=self._work, name="asr-job", daemon=True),
                 Thread(target=self._expire, name="asr-job-expiry", daemon=True),
@@ -92,17 +108,18 @@ class ASRJobs:
 
     def _prune(self, now):
         while self._finished:
-            finished_at, identifier = self._finished[0]
+            finished_at, _ = next(iter(self._finished.values()))
             if len(self._finished) <= self.max_results and now < finished_at + self.result_ttl:
                 break
-            self._finished.popleft()
-            del self._jobs[identifier]
+            self._finished.popitem(last=False)
 
     @contextmanager
     def reserve(self):
         """Hold one job slot while the caller stages the upload outside the queue lock."""
         with self._ready:
-            if not self._started or self._pending + len(self._reservations) >= self.max_pending:
+            reserved = len(self._reservations)
+            if (not self._started or self._pending + reserved >= self.max_pending
+                    or self._owned_directories + reserved >= 2 * self.max_pending):
                 raise HTTPException(503, "转写任务队列不可用或已满", headers={"Retry-After": "1"})
             identifier = uuid4().hex
             self._reservations.add(identifier)
@@ -116,11 +133,12 @@ class ASRJobs:
         with self._ready:
             if identifier not in self._reservations:
                 raise HTTPException(503, "转写任务名额已失效", headers={"Retry-After": "1"})
-            job = Job(identifier, directory, run, copy_context(), monotonic() + self.wait_seconds)
+            job = Job(identifier, directory, run, copy_context(), monotonic() + self.wait_seconds, self._cleanup_queue)
             self._reservations.remove(identifier)
             self._jobs[identifier] = job
             self._queued.append(job)
             self._pending += 1
+            self._owned_directories += 1
             self._ready.notify_all()
             return identifier
 
@@ -132,7 +150,8 @@ class ASRJobs:
         job.status, job.result, job.error = status, result, error
         self._pending -= 1
         now = monotonic()
-        self._finished.append((now, job.identifier))
+        del self._jobs[job.identifier]
+        self._finished[job.identifier] = (now, self._snapshot(job))
         self._prune(now)
         self._ready.notify_all()
 
@@ -149,31 +168,28 @@ class ASRJobs:
         return self._stop(job, "failed", error={"status_code": exc.status_code, "detail": exc.detail})
 
     def _expire(self):
-        while True:
-            cleanup = []
-            with self._ready:
-                if not self._started:
-                    return
-                candidates = list(self._queued)
-                if self._active is not None and self._active.status == "running":
-                    candidates.append(self._active)
-                now = monotonic()
-                self._prune(now)
-                next_deadline = None
-                for job in candidates:
-                    if job.deadline <= now:
-                        was_queued = job.status == "queued"
-                        if self._expire_job(job) and was_queued:
-                            cleanup.append(job)
-                    elif next_deadline is None or job.deadline < next_deadline:
-                        next_deadline = job.deadline
-                if self._finished:
-                    result_expiry = self._finished[0][0] + self.result_ttl
-                    next_deadline = result_expiry if next_deadline is None else min(next_deadline, result_expiry)
-                if not cleanup:
-                    self._ready.wait(None if next_deadline is None else max(0, next_deadline - monotonic()))
-            for job in cleanup:
-                self._cleanup(job)
+        with self._ready:
+            while self._started:
+                next_deadline = self._expire_due(monotonic())
+                self._ready.wait(None if next_deadline is None else max(0, next_deadline - monotonic()))
+
+    def _expire_due(self, now):
+        candidates = list(self._queued)
+        if self._active is not None and self._active.status == "running":
+            candidates.append(self._active)
+        self._prune(now)
+        next_deadline = None
+        for job in candidates:
+            if job.deadline <= now:
+                was_queued = job.status == "queued"
+                if self._expire_job(job) and was_queued:
+                    job.release_audio()
+            elif next_deadline is None or job.deadline < next_deadline:
+                next_deadline = job.deadline
+        if self._finished:
+            result_expiry = next(iter(self._finished.values()))[0] + self.result_ttl
+            next_deadline = result_expiry if next_deadline is None else min(next_deadline, result_expiry)
+        return next_deadline
 
     def _work(self):
         while True:
@@ -185,6 +201,7 @@ class ASRJobs:
                 self._active = job
                 job.status = "running"
             job.context.run(self._run, job)
+            del job
 
     def _run(self, job):
         result = error = None
@@ -197,26 +214,41 @@ class ASRJobs:
             logger.exception("ASR job failed: %s", job.identifier)
             error = {"status_code": 500, "detail": "语音识别失败"}
         finally:
-            self._cleanup(job)
             with self._ready:
                 self._active = None
                 expired = job.status == "running" and job.deadline <= monotonic() and self._expire_job(job)
                 if not expired and job.status == "running":
                     self._finish(job, "succeeded" if error is None else "failed", result=result, error=error)
+                job.release_audio()
 
-    @staticmethod
-    def _cleanup(job):
+    def _clean_audio(self):
+        while (item := self._cleanup_queue.get()) is not None:
+            self._remove_audio(*item)
+
+    def _remove_audio(self, identifier, directory):
         try:
-            job.directory.cleanup()
+            try:
+                directory.cleanup()
+            except OSError:
+                # A just-closed decoder file can still be locked briefly on Windows.
+                sleep(0.05)
+                directory.cleanup()
         except OSError:
-            logger.exception("Could not remove temporary audio for ASR job %s", job.identifier)
+            logger.exception("Could not remove temporary audio for ASR job %s", identifier)
+        finally:
+            with self._ready:
+                self._owned_directories -= 1
+                if not self._started:
+                    self._ready.notify_all()
 
     def _get(self, identifier):
         self._prune(monotonic())
         job = self._jobs.get(identifier)
-        if job is None:
-            raise HTTPException(404, "转写任务不存在或已过期")
-        return job
+        if job is not None:
+            return job
+        if identifier in self._finished:
+            return self._finished[identifier][1].copy()
+        raise HTTPException(404, "转写任务不存在或已过期")
 
     @staticmethod
     def _snapshot(job):
@@ -224,22 +256,29 @@ class ASRJobs:
 
     def get(self, identifier):
         with self._ready:
-            return self._snapshot(self._get(identifier))
+            job = self._get(identifier)
+            return self._snapshot(job) if isinstance(job, Job) else job
 
     def cancel(self, identifier):
         with self._ready:
             job = self._get(identifier)
-            if job.status == "canceled":
-                return self._snapshot(job)
+            if isinstance(job, dict):
+                if job["status"] == "canceled":
+                    return job
+                raise HTTPException(409, "任务已开始推理或已结束，无法取消")
             was_queued = job.status == "queued"
-            if job.status not in ("queued", "running") or not self._stop(job, "canceled"):
+            if not self._stop(job, "canceled"):
                 raise HTTPException(409, "任务已开始推理或已结束，无法取消")
             snapshot = self._snapshot(job)
         if was_queued:
-            self._cleanup(job)
+            self._remove_audio(identifier, job.directory)
         return snapshot
 
     def close(self):
+        with self._lifecycle:
+            self._close()
+
+    def _close(self):
         with self._ready:
             self._started = False
             self._reservations.clear()
@@ -249,13 +288,19 @@ class ASRJobs:
         for thread in self._threads:
             thread.join()
         with self._ready:
-            queued = list(self._queued)
+            for job in self._queued:
+                job.release_audio()
             self._queued.clear()
             self._jobs.clear()
             self._finished.clear()
             self._pending = 0
-        for job in queued:
-            self._cleanup(job)
+            if self._cleaner is not None:
+                self._cleanup_queue.put(None)
+        if self._cleaner is not None:
+            self._cleaner.join()
+            self._cleaner = None
+        with self._ready:
+            self._ready.wait_for(lambda: self._owned_directories == 0)
 
 
 asr_jobs = ASRJobs(

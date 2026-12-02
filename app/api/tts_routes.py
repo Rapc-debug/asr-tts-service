@@ -5,7 +5,7 @@ import logging
 import math
 import os
 import wave
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from queue import Queue
 from threading import Event
 from time import monotonic, perf_counter
@@ -127,28 +127,60 @@ def _call_synthesis(**arguments) -> dict:
         return result
 
 
-def _join_wav(parts: list[bytes]) -> bytes:
-    if not parts:
-        raise ModelFailure("TTS returned no WAV segments")
-    if len(parts) == 1:
-        return parts[0]
+def _segmented_wav(arguments, stop):
     output = io.BytesIO()
-    with wave.open(output, "wb") as joined:
-        audio_format = None
-        for part in parts:
-            with wave.open(io.BytesIO(part), "rb") as source:
-                current_format = source.getparams()[:3]
-                if audio_format is None:
-                    audio_format = current_format
-                    joined.setparams(source.getparams())
-                elif current_format != audio_format:
-                    raise ModelFailure("TTS audio format changed between segments")
-                frame_count = source.getnframes()
-                frames = source.readframes(frame_count)
-                if len(frames) != frame_count * source.getnchannels() * source.getsampwidth():
-                    raise ModelFailure("TTS returned an incomplete WAV segment")
-                joined.writeframesraw(frames)
-    return output.getvalue()
+    joined = None
+    with ExitStack() as files, inference_slot(kind="tts", resumable=True, stop=stop) as checkpoint:
+        check_client(stop)
+        deadline = monotonic() + worker.execution_seconds
+        segments = worker.call("tts_prepare", text=arguments["text"], deadline=deadline, stop=stop)
+        if not segments:
+            raise ModelFailure("TTS returned no WAV segments")
+        for index, segment in enumerate(segments):
+            check_client(stop)
+            if index and not checkpoint(deadline):
+                check_client(stop)
+                raise WorkerRequestTimeout("WAV expired while waiting to resume")
+            check_client(stop)
+            part = _call_synthesis(**{**arguments, "text": segment}, prepared=True, deadline=deadline,
+                                   stop=stop, reset_tts_timeouts=index == len(segments) - 1)["audio"]
+            try:
+                with io.BytesIO(part) as stream, wave.open(stream, "rb") as source:
+                    if len(segments) > 1:
+                        if joined is None:
+                            joined = files.enter_context(wave.open(output, "wb"))
+                            joined.setparams(source.getparams())
+                        elif source.getparams()[:3] != joined.getparams()[:3]:
+                            raise ModelFailure("TTS audio format changed between segments")
+                    _copy_wav_frames(source, joined, stop, deadline)
+            except (wave.Error, EOFError) as exc:
+                raise ModelFailure("TTS returned an invalid WAV segment") from exc
+            if len(segments) == 1:
+                return {"audio": part}
+            del part
+    check_client(stop)
+    return {"audio": output.getvalue()}
+
+
+def _copy_wav_frames(source, joined, stop, deadline):
+    frame_size = source.getnchannels() * source.getsampwidth()
+    remaining = source.getnframes()
+    if remaining == 0:
+        raise ModelFailure("TTS returned an empty WAV segment")
+    while remaining:
+        check_client(stop)
+        if monotonic() >= deadline:
+            raise WorkerRequestTimeout("WAV expired while assembling audio")
+        count = min(remaining, max(1, 65536 // frame_size))
+        frames = source.readframes(count)
+        if len(frames) != count * frame_size:
+            raise ModelFailure("TTS returned an incomplete WAV segment")
+        if joined is not None:
+            joined.writeframesraw(frames)
+        remaining -= count
+    if source.readframes(1):
+        raise ModelFailure("TTS returned a partial PCM frame")
+    check_client(stop)
 
 
 def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None = None) -> dict:
@@ -157,23 +189,7 @@ def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None 
     with _tts_errors():
         if (TTS_WAV_SEGMENTED and include_audio and len(text) >= WAV_SEGMENT_MIN_CHARS
                 and not ("<|" in text and "|>" in text)):
-            parts = []
-            with inference_slot(kind="tts", resumable=True, stop=stop) as checkpoint:
-                check_client(stop)
-                deadline = monotonic() + worker.execution_seconds
-                segments = worker.call("tts_prepare", text=text, deadline=deadline, stop=stop)
-                for index, segment in enumerate(segments):
-                    check_client(stop)
-                    if index and not checkpoint(deadline):
-                        check_client(stop)
-                        raise WorkerRequestTimeout("WAV expired while waiting to resume")
-                    check_client(stop)
-                    parts.append(_call_synthesis(
-                        **{**arguments, "text": segment}, prepared=True, deadline=deadline, stop=stop,
-                        reset_tts_timeouts=index == len(segments) - 1,
-                    )["audio"])
-            check_client(stop)
-            return {"audio": _join_wav(parts)}
+            return _segmented_wav(arguments, stop)
         with inference_slot(kind="tts", stop=stop):
             check_client(stop)
             return _call_synthesis(**arguments, stop=stop)

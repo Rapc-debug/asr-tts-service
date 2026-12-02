@@ -39,6 +39,103 @@ def fake_ffmpeg(pcm=b"\x01\x00"):
 
 
 class ASRTests(TestCase):
+    def test_expiry_keeps_advancing_with_bounded_cleanup_backlog(self):
+        jobs = ASRJobs(2, 8, 60, wait_seconds=0.15)
+        running, finish, cleaning, release = (Event() for _ in range(4))
+        def hold(job):
+            job.begin_inference()
+            running.set()
+            finish.wait(5)
+            return {}
+        class Directory:
+            def cleanup(self):
+                cleaning.set()
+                release.wait(5)
+        jobs.start()
+        try:
+            jobs.submit(TemporaryDirectory(), hold)
+            self.assertTrue(running.wait(2))
+            jobs.submit(Directory(), hold)
+            self.assertTrue(cleaning.wait(2))
+            for _ in range(2):
+                identifier = jobs.submit(TemporaryDirectory(), hold)
+                until = monotonic() + 1
+                while jobs.get(identifier)["status"] == "queued" and monotonic() < until:
+                    sleep(0.005)
+                self.assertEqual(jobs.get(identifier)["error"]["status_code"], 408)
+            with self.assertRaises(HTTPException) as busy, jobs.reserve():
+                self.fail("admitted more recordings while cleanup was blocked")
+            self.assertEqual(busy.exception.status_code, 503)
+            self.assertEqual(busy.exception.headers["Retry-After"], "1")
+        finally:
+            release.set()
+            finish.set()
+            jobs.close()
+        jobs.start()
+        try:
+            with jobs.reserve():
+                pass
+            self.assertEqual(jobs._owned_directories, 0)
+        finally:
+            jobs.close()
+
+    def test_decoded_job_can_release_audio_before_inference_completes(self):
+        jobs = ASRJobs(1, 2, 60)
+        audio = TemporaryDirectory()
+        path = Path(audio.name) / "sample.pcm"
+        path.write_bytes(bytes(32))
+        def infer(samples, speaker_count, *, job):
+            job.begin_inference()
+            until = monotonic() + 1
+            while path.exists() and monotonic() < until:
+                sleep(0.005)
+            self.assertFalse(path.exists())
+            return asr_routes.ASRResponse(success=True, message="ok", text="完成", sentences=[])
+        jobs.start()
+        try:
+            with patch.object(asr_routes, "_recognize", infer):
+                identifier = jobs.submit(audio, lambda job: asr_routes._run_job(path, "s16le", None, job))
+                until = monotonic() + 2
+                while jobs.get(identifier)["status"] in ("running", "queued") and monotonic() < until:
+                    sleep(0.005)
+                self.assertEqual(jobs.get(identifier)["status"], "succeeded")
+        finally:
+            jobs.close()
+
+    def test_shutdown_drains_cleanup_and_retries_a_transient_file_lock(self):
+        jobs = ASRJobs(1, 1, 60)
+        jobs.start()
+        jobs.start()
+        deleting, release = Event(), Event()
+        audio = TemporaryDirectory()
+        remove = audio.cleanup
+        calls = []
+        def cleanup():
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("temporary file lock")
+            deleting.set()
+            release.wait(3)
+            remove()
+        try:
+            with patch.object(audio, "cleanup", cleanup), ThreadPoolExecutor(1) as pool:
+                identifier = jobs.submit(audio, lambda job: {})
+                self.assertTrue(deleting.wait(2))
+                self.assertEqual(jobs.get(identifier)["status"], "succeeded")
+                stopping = pool.submit(jobs.close)
+                try:
+                    with jobs._ready:
+                        self.assertTrue(jobs._ready.wait_for(lambda: not jobs._started, 1))
+                    self.assertFalse(stopping.done())
+                finally:
+                    release.set()
+                stopping.result(2)
+                self.assertFalse(Path(audio.name).exists())
+                self.assertEqual(len(calls), 2)
+        finally:
+            release.set()
+            jobs.close()
+
     def test_pcm_wav_reader_preserves_samples_and_enforces_limits(self):
         pcm = np.array([-32768, -1, 0, 1, 32767], dtype="<i2")
 
@@ -650,6 +747,43 @@ class ASRTests(TestCase):
 
 
 class TTSTests(TestCase):
+    def test_segmented_wav_rejects_missing_empty_truncated_and_mismatched_segments(self):
+        def wav(rate, frames):
+            output = io.BytesIO()
+            with wave.open(output, "wb") as audio:
+                audio.setparams((1, 2, rate, 0, "NONE", ""))
+                audio.writeframes(frames)
+            return output.getvalue()
+        good = wav(24000, bytes(16))
+        for parts in ([], [b"invalid"], [wav(24000, b"")], [good[:-2]], [good, wav(16000, bytes(2))],
+                      [good[:-2], good]):
+            with self.subTest(lengths=[len(p) for p in parts]):
+                model = Mock(execution_seconds=30)
+                model.call.return_value = ["测试"] * len(parts)
+                with (patch.object(tts_routes, "worker", model),
+                      patch.object(tts_routes, "_call_synthesis", side_effect=[{"audio": p} for p in parts]) as synth,
+                      self.assertRaises(ModelFailure)):
+                    tts_routes._segmented_wav({"text": "测试"}, None)
+                if parts and parts[0] == good[:-2]:
+                    self.assertEqual(synth.call_count, 1)
+
+    def test_wav_assembly_checks_disconnect_and_deadline_between_blocks(self):
+        data = io.BytesIO()
+        with wave.open(data, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", ""))
+            wav.writeframes(bytes(180000))
+        for canceled in (True, False):
+            stop, writer = Event(), Mock()
+            if canceled:
+                writer.writeframesraw.side_effect = lambda _: stop.set()
+            with (wave.open(io.BytesIO(data.getvalue()), "rb") as wav,
+                  patch.object(tts_routes, "monotonic", side_effect=[0, 5]),
+                  self.assertRaises(HTTPException if canceled else WorkerRequestTimeout) as caught):
+                tts_routes._copy_wav_frames(wav, writer, stop, 4)
+            if canceled:
+                self.assertEqual(caught.exception.status_code, 499)
+            writer.writeframesraw.assert_called_once()
+
     def test_disconnect_cancels_active_json_and_segmented_wav_synthesis(self):
         first_started = Event()
         model = Mock(execution_seconds=120)

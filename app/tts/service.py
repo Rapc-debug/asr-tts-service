@@ -226,8 +226,10 @@ class TTSService:
                 import torchaudio
 
                 audio = io.BytesIO()
+                waveform = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-1)
+                chunks.clear()
                 torchaudio.save(
-                    audio, torch.cat(chunks, dim=-1), self.model.sample_rate,
+                    audio, waveform, self.model.sample_rate,
                     format="wav", encoding="PCM_S", bits_per_sample=16,
                 )
                 result["audio"] = audio.getvalue()

@@ -141,6 +141,8 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 
 已接收的任务会在等待预算内等模型子进程恢复，再开始推理。默认预算是从受理到开始模型推理的 300 秒，包含后台排队、解码和等待 GPU。在期限内未开始推理的任务标为 `failed`，`error.status_code` 为 `408`，并释放后台队列名额。已进入推理的任务使用单独的推理时限。
 
+后台任务解码成功后即把临时录音交给独立线程删除，随后用内存中的采样等待推理。清理慢时，过期检查和结果查询仍继续。已预留、使用中和等待清理的任务录音目录合计最多为任务名额的两倍（默认 16 个）；达到上限时，新提交返回 `503` 和 `Retry-After: 1`。服务正常关闭时会等待已接管的清理操作结束。
+
 #### DELETE /api/v1/asr/jobs/{job_id}
 
 取消尚未开始推理的任务，返回 HTTP `200` 和 `status: "canceled"`。可以重复取消，或通过查询接口读取该状态。排队中的任务被取消或过期时，服务先更新状态并释放名额，再删除临时录音。删除期间其他请求可查询状态、提交新任务。已经开始解码的录音在预处理退出后清理。任务已开始推理或已结束时返回 `409`。
@@ -191,6 +193,8 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 
 设置 `TTS_WAV_SEGMENTED=1` 后，48 字及以上的文本可在合适的标点处切分。每段完成后，如果已有请求排队，整段合成会先让出推理槽，随后继续合成并返回一个 WAV。分段可能改变语句停顿。客户端断线后，排队中的请求会取消，正在合成的请求会在模型能安全退出时停止。模型清理当前请求后释放推理槽。首次获得推理槽后的总时限包含分段间的等待。
 
+合成的每一段会校验采样格式和数据长度，再按顺序追加到最终 WAV。遇到空音频、数据截断或段间格式变化时，该请求返回错误；客户端只在完整 WAV 就绪后收到音频。
+
 #### POST /api/v1/tts/synthesize/stream
 
 流式合成。请求字段与 WAV 接口相同，语速支持 `1.0`。首块音频就绪后，接口开始传输原始 PCM，可边接收边播放。响应头 `X-Audio-Format`、`X-Audio-Sample-Rate` 和 `X-Audio-Channels` 给出 `s16le`、采样率和声道数。当前模型输出 24 kHz 单声道。HTTP 分块边界可以落在两个采样字节之间，播放器需要保留余下的字节。
@@ -223,40 +227,32 @@ ffmpeg -f s16le -ar 24000 -ac 1 -i tts.pcm tts.wav
 | 服务端 → 客户端 | 二进制帧 | 单声道 PCM，按接收顺序播放 |
 | 服务端 → 客户端 | `{"type":"done"}` 或 `{"type":"error","status":503,"detail":"…"}` | 完整结束或失败，随后关闭连接 |
 
-每条回答最多 1000 个字符，相邻输入帧最多间隔 15 秒。累计有 4 个可送入模型的非空白字符后，服务才申请推理槽。比如只发了“验证码00”时，其他请求仍可使用 GPU。收到 `end` 会提交剩余文本，短回答也能合成。推理开始后仍会占槽等后续输入。生成途中可以关闭 WebSocket 取消本次合成。只有收到 `done` 才算完整。队列繁忙或模型冷却时，`error` 帧中的 `retry_after_seconds` 表示建议等待的秒数。下面的适配函数接收大模型的异步文本迭代器，`on_pcm` 可把音频块送入播放器或写入文件。
+每条回答最多 1000 个字符，相邻输入帧最多间隔 15 秒。累计有 4 个可送入模型的非空白字符后，服务才申请推理槽。比如只发了“验证码00”时，其他请求仍可使用 GPU。收到 `end` 会提交剩余文本，短回答也能合成。推理开始后仍会占槽等后续输入。生成途中可以关闭 WebSocket 取消本次合成。只有收到 `done` 才算完整。队列繁忙或模型冷却时，`error` 帧中的 `retry_after_seconds` 表示建议等待的秒数。
+
+Python 客户端 `app.duplex_client.speak` 接收大模型的异步文本迭代器。播放器提供三个回调：`write_pcm(data, rate)` 异步接收 PCM，`clear()` 同步丢弃已排队的声音，`drain()` 等待设备播完。默认收到首块就交付；例如设 `start_buffer_ms=220`，会在首块到达后多等 220 毫秒再开始，后续块直接交付。回调应避免阻塞事件循环。
+
+WebSocket 连上后，客户端最多等待 `ready_timeout` 秒接收 `ready`（默认 10 秒）。超时会结束连接，并关闭支持 `aclose()` 的上游文本迭代器。
 
 ```python
-import json
+import asyncio
+from contextlib import suppress
+from app.duplex_client import speak
 
-import anyio
-import websockets
+# 在对话事件循环中保留当前这一轮的 Task。
+loop = asyncio.get_running_loop()
+turn = asyncio.create_task(speak(deltas, player.write_pcm, stop_playback=player.clear,
+                                 drain_playback=player.drain, start_buffer_ms=220))
 
+# 由应用已有的语音起点检测触发此回调，同时开始采集新一轮录音。
+def on_speech_start():
+    loop.call_soon_threadsafe(turn.cancel)
 
-async def speak(deltas, on_pcm, url="ws://127.0.0.1:8081/api/v1/tts/synthesize/duplex"):
-    async with websockets.connect(url) as ws:
-        assert json.loads(await ws.recv())["type"] == "ready"
-
-        async def send_text():
-            async for delta in deltas:
-                if delta:
-                    await ws.send(json.dumps({"type": "text", "text": delta}, ensure_ascii=False))
-            await ws.send('{"type":"end"}')
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(send_text)
-            while True:
-                frame = await ws.recv()
-                if isinstance(frame, bytes):
-                    await on_pcm(frame, rate)
-                    continue
-                event = json.loads(frame)
-                if event["type"] == "audio":
-                    rate = event["sample_rate"]
-                elif event["type"] == "done":
-                    return
-                elif event["type"] == "error":
-                    raise RuntimeError(event["detail"])
+# 正常播完或被打断后回收任务；合成或网络错误会继续向上抛出。
+with suppress(asyncio.CancelledError):
+    await turn
 ```
+
+在用户开口时取消当前轮，录音完成后即可向 `POST /api/v1/asr/recognize` 提交新录音。需要一边完整播报、一边转写时，可在第二个 PowerShell 窗口运行 `.\scripts\start-local.ps1 -CpuAsr`。该实例默认监听 `127.0.0.1:8082`，只提供 ASR 和健康检查；主服务继续在原端口处理 TTS。客户端把需要并行处理的录音提交到第二个端口。该模式会在内存中另载一套 ASR 模型，适合有空余内存和 CPU 的机器。
 
 短对话可设置 `TTS_DUPLEX_LOW_LATENCY=1` 并重启服务。该配置在双向流中跳过未使用的文本词表预测，非收尾音频块最多用 8 步做声学转换，收尾仍用模型原有的 10 步。较长回答或大模型中途停顿时，播放空档可能增加。可用下方双向流回放脚本与默认配置对比后选择。
 
@@ -341,6 +337,7 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | PUNC_MODEL_PATH | `models/` 下的标点模型 | 标点模型目录 |
 | SPK_MODEL_PATH | `models/` 下的 CAM++ 模型 | 说话人分段模型目录 |
 | ASR_DEVICE | 有 CUDA 时为 `cuda:0`，否则为 `cpu` | ASR 运行设备 |
+| ASR_ONLY | 0 | 设为 1 时仅注册 ASR 和服务状态路由，并跳过 TTS 预热 |
 | ASR_ENABLE_DIARIZATION | 0 | 设为 1 后对分句标注说话人 |
 | ASR_AUDIO_DIR | 项目下的 `audio/` | 路径识别允许访问的目录 |
 | ASR_MAX_AUDIO_BYTES | 26214400 | 单个音频的字节上限 |
@@ -419,6 +416,14 @@ GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并
 
 ```powershell
 .\venv\tts\Scripts\python.exe .\scripts\benchmark-duplex.py "您好，请到前台办理预约。" --pause-after-first --pause 8 --asr-wav .\audio\short.wav --trace-chunks
+```
+
+另开 CPU 转写实例后，可用同一次回放比较立即起播和延迟起播的预计断音，并记录 CPU 接口的实际响应耗时。
+
+`connect_to_first_audio_ms` 从发起 WebSocket 连接算到收到第一块 PCM，包含握手和等待 `ready`。使用 `--asr-wav` 时，查看 `concurrent_asr.outcome` 核对转写结果。TTS 完成而转写失败时，脚本仍输出本次音频测量结果，随后以退出码 1 结束。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-duplex.py "您好，请到前台办理预约。" --start-buffer-ms 220 --asr-wav .\audio\short.wav --asr-url http://127.0.0.1:8082/api/v1/asr/recognize
 ```
 
 使用 `--compare-stream-flow-steps` 会分别启动并预热两个配置，在同一台机器和同一条文本上记录首块音频、首次声学转换和总耗时。

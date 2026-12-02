@@ -3,6 +3,7 @@ ASR Service - FastAPI Application
 HTTP API for a supervised single-GPU model process
 """
 
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -19,12 +20,14 @@ from app.telemetry import RequestTelemetry
 from app.tts.service import COSYVOICE_AVAILABLE, TTS_PRELOAD
 from app.worker import ModelFailure, WorkerTimeout, WorkerUnavailable, worker
 
+ASR_ONLY = os.getenv("ASR_ONLY", "0").strip().lower() in {"1", "true", "on", "yes"}
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
         await run_in_threadpool(worker.start)
-        if TTS_PRELOAD and COSYVOICE_AVAILABLE:
+        if not ASR_ONLY and TTS_PRELOAD and COSYVOICE_AVAILABLE:
             try:
                 await run_in_threadpool(worker.call, "warmup")
             except (ModelFailure, WorkerTimeout, WorkerUnavailable):
@@ -60,8 +63,9 @@ app.add_middleware(RequestTelemetry)
 
 # 注册路由
 app.include_router(asr_router)
-app.include_router(tts_router)
-app.include_router(duplex_router)
+if not ASR_ONLY:
+    app.include_router(tts_router)
+    app.include_router(duplex_router)
 
 
 @app.get("/")
