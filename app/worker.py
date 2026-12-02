@@ -13,7 +13,7 @@ from time import monotonic, perf_counter
 from app.telemetry import record_gpu_snapshot, request_id
 
 logger = logging.getLogger("uvicorn.error.service")
-TTS_OPERATIONS = ("tts", "tts_stream", "warmup")
+TTS_OPERATIONS = ("tts", "tts_stream", "tts_prepare", "warmup")
 STREAM_CANCEL = "cancel_stream"
 
 
@@ -116,6 +116,8 @@ def serve_models(connection):
                     result = {"cuda_available": torch.cuda.is_available(), "diarization": asr.diarization}
                 elif operation == "asr":
                     result = get_asr_service().recognize(**arguments)
+                elif operation == "tts_prepare":
+                    result = get_tts_service(progress=progress).prepare_wav(**arguments, progress=progress)
                 elif operation == "tts":
                     started = perf_counter()
                     model = get_tts_service(progress=progress)
@@ -372,14 +374,15 @@ class InferenceWorker:
         finally:
             stopped.set()
 
-    def call(self, operation: str, **arguments):
-        result, = self._execute(operation, arguments)
+    def call(self, operation: str, *, deadline: float | None = None, reset_tts_timeouts: bool = True, **arguments):
+        result, = self._execute(operation, arguments, deadline=deadline, reset_tts_timeouts=reset_tts_timeouts)
         return result
 
     def stream(self, *, stop: Event | None = None, **arguments):
         return self._execute("tts_stream", arguments, stop=stop if stop is not None else Event())
 
-    def _execute(self, operation: str, arguments: dict, *, stop: Event | None = None):
+    def _execute(self, operation: str, arguments: dict, *, stop: Event | None = None,
+                 deadline: float | None = None, reset_tts_timeouts: bool = True):
         is_tts = operation in TTS_OPERATIONS
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
@@ -392,11 +395,16 @@ class InferenceWorker:
                 raise TTSOnCooldown(retry_after)
             if self._health.state != "ready" or self._closing.is_set():
                 raise WorkerNotReady("Model process is unavailable")
+            seconds = self.execution_seconds
+            if deadline is not None:
+                seconds = min(seconds, deadline - monotonic())
+                if seconds <= 0:
+                    raise WorkerRequestTimeout("The request deadline expired before model admission")
             tts = self._health.tts
             if is_tts and tts in ("cold", "failed"):
                 self._health = replace(self._health, tts="loading")
             discarded = False
-            with closing(self._messages(operation, arguments, self.execution_seconds, stop=stop)) as replies:
+            with closing(self._messages(operation, arguments, seconds, stop=stop)) as replies:
                 while True:
                     try:
                         status, result, tts = next(replies)
@@ -419,7 +427,7 @@ class InferenceWorker:
                             if stop is not None:
                                 stop.set()
                             discarded = True
-            if status == "ok" and is_tts:
+            if status == "ok" and is_tts and operation != "tts_prepare" and reset_tts_timeouts:
                 self._reset_tts_timeouts()
             if discarded or status == "canceled":
                 return

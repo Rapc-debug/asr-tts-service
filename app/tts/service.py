@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
@@ -23,11 +24,30 @@ TTS_MODEL_PATH = Path(os.getenv(
 ))
 DEFAULT_SPEAKER = "中文女"
 TTS_PRELOAD = os.getenv("TTS_PRELOAD", "0").strip().lower() in {"1", "true", "yes", "on"}
+TTS_WAV_SEGMENTED = os.getenv("TTS_WAV_SEGMENTED", "0").strip().lower() in {"1", "true", "yes", "on"}
+TTS_STREAM_FLOW_STEPS = int(os.getenv("TTS_STREAM_FLOW_STEPS", "10"))
+if not 6 <= TTS_STREAM_FLOW_STEPS <= 10:
+    raise ValueError("TTS_STREAM_FLOW_STEPS must be between 6 and 10")
+WAV_SEGMENT_MIN_CHARS = 48
 INITIALIZATION_RETRY_SECONDS = 15
 
 
 class TTSUnavailable(RuntimeError):
     pass
+
+
+def _wav_phrases(text):
+    while len(text) >= WAV_SEGMENT_MIN_CHARS:
+        boundaries = [
+            mark.end() for mark in re.finditer(r'(?:[。！？；!?;]|(?<!\d)，|，(?!\d))["”’」』]*', text)
+            if 18 <= mark.end() <= len(text) - 18
+        ]
+        if not boundaries:
+            break
+        split = min(boundaries, key=lambda index: abs(index - 36))
+        yield text[:split]
+        text = text[split:]
+    yield text
 
 
 @dataclass(frozen=True)
@@ -91,6 +111,14 @@ class TTSService:
         speaker = next(iter(speaker_references()))
         self.synthesize("你好，语音服务正在预热。", speaker, include_audio=False, progress=progress)
 
+    def prepare_wav(self, text: str, *, progress=None) -> list[str]:
+        with phase(progress, "tts_prepare"):
+            normalized = self.model.frontend.text_normalize(text, split=True)
+            segments = [phrase for segment in normalized for phrase in _wav_phrases(segment)]
+        if not segments:
+            raise RuntimeError("CosyVoice2 did not return text segments")
+        return segments
+
     def stream_pcm(self, text: str, speaker: str, *, progress=None, canceled=None):
         import torch
 
@@ -101,7 +129,7 @@ class TTSService:
             if canceled is not None and canceled():
                 raise SynthesisCanceled
             with (
-                observe_synthesis(model, progress, canceled=canceled),
+                observe_synthesis(model, progress, canceled=canceled, stream_flow_steps=TTS_STREAM_FLOW_STEPS),
                 closing(self.model.inference_zero_shot(
                     text, "", "", zero_shot_spk_id=speaker, stream=True,
                 )) as outputs,
@@ -129,14 +157,14 @@ class TTSService:
     def synthesize(
         self, text: str, speaker: str = DEFAULT_SPEAKER, speed: float = 1.0,
         *, include_audio: bool = True, timings: dict[str, float] | None = None, progress=None,
-        deadline: float | None = None,
+        deadline: float | None = None, prepared: bool = False,
     ) -> dict:
         started = perf_counter()
         chunks = []
         has_audio = False
         with observe_synthesis(self.model.model, progress, deadline=deadline):
             for output in self.model.inference_zero_shot(
-                text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed,
+                text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed, text_frontend=not prepared,
             ):
                 chunk = output["tts_speech"]
                 if chunk.numel() > 0:

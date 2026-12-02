@@ -18,6 +18,7 @@ class Waiter:
     deadline: float
     short_asr: bool
     streaming: bool
+    yielded: bool = False
 
 
 class InferenceQueue:
@@ -54,8 +55,10 @@ class InferenceQueue:
         return next((waiter for waiter in foreground if waiter.streaming), first)
 
     def _next_waiter(self, now):
-        batch = next((waiter for waiter in self._waiting if waiter.background), None)
-        foreground = [waiter for waiter in self._waiting if not waiter.background]
+        # A checkpoint gives another waiting request one turn before resuming.
+        ready = [waiter for waiter in self._waiting if not waiter.yielded] or self._waiting
+        batch = next((waiter for waiter in ready if waiter.background), None)
+        foreground = [waiter for waiter in ready if not waiter.background]
         if batch is not None and (not foreground or self._foreground_passes >= self.foreground_burst):
             return batch
         if now < self._interactive_until:
@@ -73,9 +76,54 @@ class InferenceQueue:
             first = next((waiter for waiter in foreground if waiter.kind not in (None, first.kind)), first)
         return self._prioritize_stream(first, foreground, now)
 
+    def _wait_for_slot(self, position, started, stop=None, *, stage="queue"):
+        try:
+            while True:
+                if stop is not None and stop.is_set():
+                    record_stage(stage, started, "canceled")
+                    raise self._busy()
+                now = monotonic()
+                remaining = position.deadline - now
+                if remaining <= 0:
+                    record_stage(stage, started, "timeout")
+                    raise self._busy()
+                if not self._active and self._next_waiter(now) is position:
+                    return
+                if not self._active and now < self._interactive_until:
+                    remaining = min(remaining, self._interactive_until - now)
+                self._ready.wait(min(remaining, 0.1) if stop is not None else remaining)
+        finally:
+            self._waiting.remove(position)
+            self._ready.notify_all()
+
+    def _activate(self, kind, background, short_asr, streaming):
+        self._active = True
+        self._interactive_until = 0.0
+        for waiter in self._waiting:
+            waiter.yielded = False
+        if background:
+            self._foreground_passes = 0
+            return
+        self._last_kind = kind
+        waiting_tts = any(waiter.kind == "tts" for waiter in self._waiting)
+        if self.interactive_grace:
+            waiting_full_tts = any(waiter.kind == "tts" and not waiter.streaming for waiter in self._waiting)
+            if (kind == "tts" and not streaming) or not waiting_full_tts:
+                self._stream_passed = False
+            elif streaming:
+                self._stream_passed = True
+        if kind == "tts" or not waiting_tts:
+            self._short_asr_passes = 0
+        elif short_asr:
+            self._short_asr_passes += 1
+        self._foreground_passes = self._foreground_passes + 1 if any(
+            waiter.background for waiter in self._waiting
+        ) else 0
+
     @contextmanager
     def slot(self, *, kind: str | None = None, background: bool = False, short_asr: bool = False,
-             streaming: bool = False, deadline: float | None = None, stop: Event | None = None):
+             streaming: bool = False, deadline: float | None = None, stop: Event | None = None,
+             resumable: bool = False):
         started = perf_counter()
         with self._ready:
             if stop is not None and stop.is_set():
@@ -104,51 +152,41 @@ class InferenceQueue:
                 if background:
                     self._foreground_passes = 0
                 self._waiting.append(position)
+                self._wait_for_slot(position, started, stop)
+            self._activate(kind, background, short_asr, streaming)
+        owns_slot = True
+
+        def checkpoint(resume_by):
+            nonlocal owns_slot
+            checkpoint_started = perf_counter()
+            with self._ready:
+                if monotonic() >= resume_by:
+                    return False
+                if not self._waiting:
+                    return True
+                # Transfer the running request's existing capacity to the wait
+                # queue atomically, even when all regular positions are taken.
+                position = Waiter(kind, background, resume_by, short_asr, streaming, yielded=True)
+                self._waiting.append(position)
+                self._active = owns_slot = False
+                self._ready.notify_all()
                 try:
-                    while True:
-                        if stop is not None and stop.is_set():
-                            record_stage("queue", started, "canceled")
-                            raise self._busy()
-                        now = monotonic()
-                        remaining = wait_until - now
-                        if remaining <= 0:
-                            record_stage("queue", started, "timeout")
-                            raise self._busy()
-                        if not self._active and self._next_waiter(now) is position:
-                            break
-                        if not self._active and now < self._interactive_until:
-                            remaining = min(remaining, self._interactive_until - now)
-                        self._ready.wait(min(remaining, 0.1) if stop is not None else remaining)
-                finally:
-                    self._waiting.remove(position)
-                    self._ready.notify_all()
-            self._active = True
-            self._interactive_until = 0.0
-            if background:
-                self._foreground_passes = 0
-            else:
-                self._last_kind = kind
-                waiting_tts = any(waiter.kind == "tts" for waiter in self._waiting)
-                if self.interactive_grace:
-                    waiting_full_tts = any(waiter.kind == "tts" and not waiter.streaming for waiter in self._waiting)
-                    if (kind == "tts" and not streaming) or not waiting_full_tts:
-                        self._stream_passed = False
-                    elif streaming:
-                        self._stream_passed = True
-                if kind == "tts" or not waiting_tts:
-                    self._short_asr_passes = 0
-                elif short_asr:
-                    self._short_asr_passes += 1
-                self._foreground_passes = self._foreground_passes + 1 if any(
-                    waiter.background for waiter in self._waiting
-                ) else 0
+                    self._wait_for_slot(position, checkpoint_started, stop, stage="queue_resume")
+                except HTTPException:
+                    return False
+                self._activate(kind, background, short_asr, streaming)
+                owns_slot = True
+            record_stage("queue_resume", checkpoint_started)
+            return True
+
         try:
             record_stage("queue", started)
-            yield
+            yield checkpoint if resumable else None
         finally:
-            with self._ready:
-                self._active = False
-                self._ready.notify_all()
+            if owns_slot:
+                with self._ready:
+                    self._active = False
+                    self._ready.notify_all()
 
     @staticmethod
     def _busy():

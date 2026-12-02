@@ -10,6 +10,34 @@ from app.tts import service as tts
 
 
 class TTSRuntimeTests(TestCase):
+    def test_wav_phrases_split_only_at_safe_punctuation_and_keep_all_text(self):
+        first = "这一句有足够多的文字，可以组成一个独立的语音段落，"
+        second = "下一句也有足够多的文字，还会保留后面最后的标点符号。"
+        segments = list(tts._wav_phrases(first + second))
+        self.assertGreater(len(segments), 1)
+        self.assertEqual("".join(segments), first + second)
+        self.assertTrue(all(len(segment) >= 18 and segment.endswith(("，", "。")) for segment in segments))
+        unsplit = ("二十四号门牌和12，000元的预算" * 4) + "。"
+        self.assertEqual(list(tts._wav_phrases(unsplit)), [unsplit])
+
+    def test_flow_step_setting_changes_streaming_blocks_and_restores_decoder(self):
+        calls = []
+
+        def decode(*, streaming, n_timesteps):
+            calls.append((streaming, n_timesteps))
+
+        noop = Mock()
+        decoder = SimpleNamespace(forward=decode)
+        model = SimpleNamespace(
+            lock=Lock(), llm_job=noop, token2wav=noop, flow=SimpleNamespace(inference=noop, decoder=decoder),
+            hift=SimpleNamespace(inference=noop),
+        )
+        with observe_synthesis(model, None, stream_flow_steps=8):
+            decoder.forward(streaming=True, n_timesteps=10)
+            decoder.forward(streaming=False, n_timesteps=10)
+        self.assertEqual(calls, [(True, 8), (False, 10)])
+        self.assertIs(decoder.forward, decode)
+
     def test_stage_observers_cover_token_thread_and_restore_model_after_failure(self):
         def tokens(*_):
             return None

@@ -11,9 +11,11 @@ import sys
 import wave
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Barrier, Thread
+from statistics import median
+from threading import Barrier, Condition, Thread
 from time import monotonic, perf_counter, sleep
 from urllib.parse import urlsplit
 
@@ -27,30 +29,69 @@ STREAM = "/api/v1/tts/synthesize/stream"
 BOUNDARY = "local-gpu-benchmark"
 MULTIPART = f"multipart/form-data; boundary={BOUNDARY}"
 TTS_TEXT = "这是本地混合负载验收测试。"
-STREAM_BODY = json.dumps({
-    "text": "这是语音服务的流式合成验收。收到第一段音频后，客户端可以边接收后续内容边播放。"
-}).encode()
+STREAM_TEXT = "这是语音服务的流式合成验收。收到第一段音频后，客户端可以边接收后续内容边播放。"
+LONG_WAV_TEXT = (
+    "您可以在订单详情中查看本次预约的最新进度，请保留确认信息。"
+    "工作人员完成资料核对后会同步处理结果，您也可以在历史记录中下载电子凭证。"
+)
 
 
 class StageRecords(logging.Handler):
     def __init__(self):
         super().__init__()
         self.records = {}
+        self.wav_segments = Counter()
+        self.first_flow_starts = {}
+        self.started = Condition(self.lock)
 
     def emit(self, record):
         fields = dict(part.split("=", 1) for part in record.getMessage().split() if "=" in part)
         identifier, stage = fields.get("request_id"), fields.get("stage")
+        if identifier and stage == "tts_progress":
+            if (fields.get("operation"), fields.get("phase"), fields.get("event")) == ("tts", "tts_tokens", "started"):
+                with self.started:
+                    self.wav_segments[identifier] += 1
+                    self.started.notify_all()
+            elif fields.get("operation") == "tts_stream" and fields.get("phase") == "tts_flow":
+                elapsed = float(fields["elapsed_ms"])
+                if fields["event"] == "started":
+                    self.first_flow_starts.setdefault(identifier, elapsed)
+                elif fields["event"] == "finished" and identifier in self.first_flow_starts:
+                    self.records.setdefault(identifier, {}).setdefault("tts_first_flow", {
+                        "duration_ms": round(elapsed - self.first_flow_starts[identifier], 1), "outcome": "ok",
+                    })
         if identifier and stage in {
-            "queue", "asr_preprocess", "asr_decode", "asr_inference", "tts_inference", "tts_first_audio",
+            "queue", "queue_resume", "asr_preprocess", "asr_decode", "asr_inference", "tts_inference", "tts_first_audio",
             "tts_model_ready", "tts_model_generate", "tts_wav_encode", "tts_ipc_overhead",
         }:
-            self.records.setdefault(identifier, {})[stage] = {
-                "duration_ms": float(fields["duration_ms"]), "outcome": fields["outcome"],
-            }
+            measurements = self.records.setdefault(identifier, {})
+            duration = float(fields["duration_ms"])
+            outcome = {"duration_ms": duration, "outcome": fields["outcome"]}
+            if stage == "queue_resume":
+                prior = measurements.get(stage, {})
+                outcome.update(
+                    count=prior.get("count", 0) + 1,
+                    duration_ms=round(prior.get("duration_ms", 0) + duration, 1),
+                )
+            measurements[stage] = outcome
 
     def get(self, identifier):
         with self.lock:
             return dict(self.records.get(identifier, {}))
+
+    def wav_ids(self):
+        with self.lock:
+            return set(self.wav_segments)
+
+    def wait_for_wav(self, seen):
+        with self.started:
+            if not self.started.wait_for(lambda: self.wav_segments.keys() - seen, timeout=30):
+                raise RuntimeError("The WAV request did not reach token generation")
+            return next(iter(self.wav_segments.keys() - seen))
+
+    def count_wav_segments(self, identifier):
+        with self.lock:
+            return self.wav_segments[identifier]
 
 
 class JobIncomplete(RuntimeError):
@@ -91,7 +132,7 @@ def request(port, path, payload=None, mime=None, *, audio=False):
     try:
         client.request("GET" if payload is None else "POST", path, payload, {"Content-Type": mime} if mime else {})
         response = client.getresponse()
-        first = response.read(1024) if audio and response.status == 200 else b""
+        first = response.read1(1024) if audio and response.status == 200 else b""
         first_ms = (perf_counter() - started) * 1000 if first else None
         body = first + response.read()
         headers = {name.lower(): value for name, value in response.getheaders()}
@@ -109,8 +150,17 @@ def checked_json(response, expected=200):
 
 def check_wav(body):
     with wave.open(io.BytesIO(body), "rb") as wav:
-        if wav.getnframes() == 0 or wav.getframerate() != 24000:
-            raise RuntimeError("TTS returned empty audio or an unexpected sample rate")
+        frames = wav.getnframes()
+        if not frames or wav.getparams()[:3] != (1, 2, 24000) or len(wav.readframes(frames)) != frames * 2:
+            raise RuntimeError("TTS did not return a complete 24 kHz mono PCM16 WAV")
+
+
+def check_stream(response):
+    status, headers, pcm, _, first = response
+    if (status != 200 or first is None or not pcm or len(pcm) % 2
+            or headers.get("x-audio-format") != "s16le" or headers.get("x-audio-channels") != "1"
+            or headers.get("x-audio-sample-rate") != "24000"):
+        raise RuntimeError(f"Unexpected streaming TTS response: status={status}, bytes={len(pcm)}")
 
 
 def wait_for_job(port, submitted):
@@ -130,41 +180,47 @@ def wait_for_job(port, submitted):
         sleep(0.3)
 
 
+def exercise_request(port, stages, item):
+    label, path, payload, mime = item
+    started = perf_counter()
+    response = request(port, path, payload, mime, audio=path in (WAV, STREAM))
+    status, headers, body, elapsed, first = response
+    outcome = str(status)
+    submit_ms = None
+    if path == JOBS and status == 202:
+        submit_ms = round(elapsed, 1)
+        try:
+            wait_for_job(port, response)
+        except JobIncomplete as exc:
+            outcome = exc.outcome
+        else:
+            outcome = "job_succeeded"
+        elapsed = (perf_counter() - started) * 1000
+    if status == 200:
+        if path == WAV:
+            check_wav(body)
+        elif path == STREAM:
+            check_stream(response)
+        elif not json.loads(body)["text"]:
+            raise RuntimeError(f"Empty transcript for {label}")
+    identifier = headers.get("x-request-id")
+    measurements = stages.get(identifier)
+    if status == 503:
+        for stage in ("asr_preprocess", "queue"):
+            if stage in measurements and measurements[stage]["outcome"] in ("full", "timeout"):
+                outcome = f"{stage}_{measurements[stage]['outcome']}"
+                break
+    return {"route": label, "status": status, "outcome": outcome, "ms": round(elapsed, 1), "submit_ms": submit_ms,
+            "first_audio_ms": round(first, 1) if first is not None else None,
+            "request_id": identifier, "stages": measurements}
+
+
 def mixed_round(port, stages, workload):
     barrier = Barrier(len(workload))
 
     def exercise(item):
-        label, path, payload, mime = item
         barrier.wait(timeout=10)
-        started = perf_counter()
-        response = request(port, path, payload, mime, audio=path == WAV)
-        status, headers, body, elapsed, first = response
-        accepted_job = path == JOBS and status == 202
-        outcome = str(status)
-        submit_ms = None
-        if accepted_job:
-            submit_ms = round(elapsed, 1)
-            try:
-                wait_for_job(port, response)
-            except JobIncomplete as exc:
-                outcome = exc.outcome
-            else:
-                outcome = "job_succeeded"
-            elapsed = (perf_counter() - started) * 1000
-        if status == 200:
-            if path == WAV:
-                check_wav(body)
-            elif not json.loads(body)["text"]:
-                raise RuntimeError(f"Empty transcript for {label}")
-        identifier = headers.get("x-request-id")
-        measurements = stages.get(identifier)
-        if status == 503:
-            for stage in ("asr_preprocess", "queue"):
-                if stage in measurements and measurements[stage]["outcome"] in ("full", "timeout"):
-                    outcome = f"{stage}_{measurements[stage]['outcome']}"
-                    break
-        return {"route": label, "status": status, "outcome": outcome, "ms": round(elapsed, 1), "submit_ms": submit_ms,
-                "first_audio_ms": first, "request_id": identifier, "stages": measurements}
+        return exercise_request(port, stages, item)
 
     with ThreadPoolExecutor(max_workers=len(workload)) as pool:
         return list(pool.map(exercise, workload))
@@ -175,13 +231,11 @@ def extended_checks(port, long_audio):
     submitted = request(port, JOBS, long_audio, MULTIPART)
     wait_for_job(port, submitted)
     job_result_ms = (monotonic() - job_started) * 1000
-    stream = request(port, STREAM, STREAM_BODY, "application/json", audio=True)
-    status, headers, pcm, elapsed, first = stream
-    if (status != 200 or first is None or len(pcm) % 2 or len(pcm) <= 1024
-            or headers.get("x-audio-format") != "s16le" or headers.get("x-audio-channels") != "1"
-            or headers.get("x-audio-sample-rate") != "24000"):
-        raise RuntimeError(f"Unexpected streaming TTS response: status={status}, bytes={len(pcm)}")
-    wav = request(port, WAV, STREAM_BODY, "application/json", audio=True)
+    payload = json.dumps({"text": STREAM_TEXT}).encode()
+    stream = request(port, STREAM, payload, "application/json", audio=True)
+    check_stream(stream)
+    _, headers, pcm, elapsed, first = stream
+    wav = request(port, WAV, payload, "application/json", audio=True)
     if wav[0] != 200:
         raise RuntimeError(f"WAV comparison failed with HTTP {wav[0]}")
     check_wav(wav[2])
@@ -198,9 +252,9 @@ def p95(values):
     return round(sorted(values)[math.ceil(len(values) * 0.95) - 1], 1) if values else None
 
 
-def summarize(results):
+def summarize(results, labels=("short_asr", "medium_asr", "long_asr", "tts")):
     routes = {}
-    for label in ("short_asr", "medium_asr", "long_asr", "tts"):
+    for label in labels:
         entries = [entry for entry in results if entry["route"] == label]
         routes[label] = {
             "outcomes": Counter(entry["outcome"] for entry in entries),
@@ -214,17 +268,104 @@ def summarize(results):
     }
 
 
+def require_gpu(port):
+    health = checked_json(request(port, "/health"))
+    if not health["cuda_available"]:
+        raise RuntimeError("This benchmark requires a CUDA-capable local environment")
+    checked_json(request(port, "/api/v1/tts/ready"))
+
+
+def comparison_report(name, args, profiles, results):
+    summary = {}
+    for profile, settings in profiles.items():
+        rows = [row for row in results if row["profile"] == profile]
+        report = summarize(rows, dict.fromkeys(row["route"] for row in rows))
+        for label, group in report["routes"].items():
+            entries = [row for row in rows if row["route"] == label and row["outcome"] in ("200", "job_succeeded")]
+            first = [row["first_audio_ms"] for row in entries if row["first_audio_ms"] is not None]
+            if first:
+                group["p50_first_audio_ms"] = round(median(first), 1)
+                group["p95_first_audio_ms"] = p95(first)
+            flow = [row["stages"]["tts_first_flow"]["duration_ms"] for row in entries
+                    if "tts_first_flow" in row["stages"]]
+            if flow:
+                group["p50_first_flow_ms"] = round(median(flow), 1)
+        summary[profile] = {**settings, **report}
+    return {"comparison": name, "tts_text_chars": len(args.tts_text), "profiles": summary, "results": results}
+
+
+def compare_wav_segmentation(args, port, stages):
+    from app.api import tts_routes
+
+    original = tts_routes.TTS_WAV_SEGMENTED
+    settings = {"original": {"segmented": False}, "segmented": {"segmented": True}}
+    outcomes = []
+    full_frames = read_wav(args.wav)
+    short_frames = read_wav(args.short_wav) if args.short_wav else full_frames
+    wav_request = ("wav", WAV, json.dumps({"text": args.tts_text}).encode(), "application/json")
+    short_request = ("short_asr", ASR, pack_wav(short_frames[:16000 * 2 * 7]), MULTIPART)
+    job_request = ("asr_job", JOBS, pack_wav(full_frames), MULTIPART)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for index in range(args.rounds):
+                names = tuple(settings) if index % 2 == 0 else tuple(reversed(settings))
+                for name in names:
+                    tts_routes.TTS_WAV_SEGMENTED = settings[name]["segmented"]
+                    seen = stages.wav_ids()
+                    wav = pool.submit(exercise_request, port, stages, wav_request)
+                    identifier = stages.wait_for_wav(seen)
+                    short = pool.submit(exercise_request, port, stages, short_request)
+                    background = pool.submit(exercise_request, port, stages, job_request)
+                    wav_result = wav.result()
+                    if wav_result["status"] != 200 or wav_result["request_id"] != identifier:
+                        raise RuntimeError("The WAV comparison did not receive the expected complete response")
+                    wav_result["segments"] = stages.count_wav_segments(identifier)
+                    if settings[name]["segmented"] and wav_result["segments"] < 2:
+                        raise RuntimeError("The selected text did not split; supply a longer text with punctuation")
+                    for row in (wav_result, short.result(), background.result()):
+                        row.update(profile=name, round=index + 1)
+                        outcomes.append(row)
+    finally:
+        tts_routes.TTS_WAV_SEGMENTED = original
+    return comparison_report("wav_segmentation", args, settings, outcomes)
+
+
+def compare_flow_steps(args):
+    variable = "TTS_STREAM_FLOW_STEPS"
+    original = os.environ.get(variable)
+    settings = {f"flow_{steps}": {"flow_steps": steps} for steps in args.compare_stream_flow_steps}
+    item = ("tts_stream", STREAM, json.dumps({"text": args.tts_text}).encode(), "application/json")
+    outcomes = []
+    try:
+        for name, profile in settings.items():
+            os.environ[variable] = str(profile["flow_steps"])
+            with benchmark_server() as (port, stages):
+                require_gpu(port)
+                check_stream(request(port, STREAM, item[2], item[3], audio=True))
+                for index in range(args.rounds):
+                    row = exercise_request(port, stages, item)
+                    if row["status"] != 200:
+                        raise RuntimeError(f"Streaming TTS flow comparison returned HTTP {row['status']}")
+                    row.update(profile=name, round=index + 1)
+                    outcomes.append(row)
+    finally:
+        if original is None:
+            os.environ.pop(variable, None)
+        else:
+            os.environ[variable] = original
+    return comparison_report("stream_flow_steps", args, settings, outcomes)
+
+
 def run(args, port, stages):
+    require_gpu(port)
+    if args.compare_wav_segmentation:
+        return compare_wav_segmentation(args, port, stages)
     frames = read_wav(args.wav)
     short_frames = read_wav(args.short_wav) if args.short_wav else frames
     short = pack_wav(short_frames[:16000 * 2 * 7])
     medium = pack_wav(frames)
     long = pack_wav((frames * 4)[:16000 * 2 * 295])
     tts_body = json.dumps({"text": args.tts_text}).encode()
-    health = checked_json(request(port, "/health"))
-    if not health["cuda_available"]:
-        raise RuntimeError("This benchmark requires a CUDA-capable local environment")
-    checked_json(request(port, "/api/v1/tts/ready"))
     solo = request(port, ASR, long, MULTIPART)
     if not checked_json(solo)["text"]:
         raise RuntimeError("The standalone long audio contains no recognized speech")
@@ -297,9 +438,34 @@ def run(args, port, stages):
     return report
 
 
+@contextmanager
+def benchmark_server():
+    server = uvicorn.Server(uvicorn.Config("app.main:app", access_log=False))
+    stages = StageRecords()
+    logger = logging.getLogger("uvicorn.error.service")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        logger.addHandler(stages)
+        thread.start()
+        try:
+            deadline = monotonic() + 320
+            while thread.is_alive() and not server.started and monotonic() < deadline:
+                sleep(0.2)
+            if not server.started:
+                raise RuntimeError("The API did not become ready")
+            yield port, stages
+        finally:
+            server.should_exit = True
+            thread.join(35)
+            logger.removeHandler(stages)
+            if thread.is_alive():
+                raise RuntimeError("The benchmark server did not shut down")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("wav", type=Path, help="16 kHz mono PCM16 WAV with speech")
+    parser.add_argument("wav", type=Path, nargs="?", help="16 kHz mono PCM16 WAV with speech")
     parser.add_argument("--short-wav", type=Path, help="Optional short speech WAV of the same format")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--app-dir", type=Path, default=ROOT, help="Source root for an alternate revision")
@@ -311,20 +477,36 @@ def main():
                         help="Compare normal alternation and short ASR priority on one warm server")
     parser.add_argument("--compare-wait-seconds", type=float, nargs=2, metavar=("FIRST", "SECOND"),
                         help="Compare two foreground queue budgets on one warm server")
-    parser.add_argument("--tts-text", default=TTS_TEXT, help="Speech to synthesize in the mixed workload")
+    parser.add_argument("--compare-wav-segmentation", action="store_true",
+                        help="Compare WAV synthesis with concurrent ASR, before and after segment checkpoints")
+    parser.add_argument("--compare-stream-flow-steps", type=int, nargs=2, metavar=("FIRST", "SECOND"),
+                        choices=range(6, 11), help="Compare two acoustic step counts on separately warmed servers")
+    parser.add_argument("--tts-text", help="Speech to synthesize in the selected workload")
     parser.add_argument("--report", type=Path, help="Save results as JSON")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    if sum((args.medium_mode == "compare", args.compare_short_asr, bool(args.compare_wait_seconds))) > 1:
+    if sum((args.medium_mode == "compare", args.compare_short_asr, bool(args.compare_wait_seconds),
+            args.compare_wav_segmentation, bool(args.compare_stream_flow_steps))) > 1:
         parser.error("Compare one variable at a time")
+    if args.wav is None and not args.compare_stream_flow_steps:
+        parser.error("Supply a WAV input for the selected workload")
+    if args.compare_stream_flow_steps and len(set(args.compare_stream_flow_steps)) != 2:
+        parser.error("--compare-stream-flow-steps requires two distinct step counts")
     if args.compare_wait_seconds and (len(set(args.compare_wait_seconds)) != 2 or any(
         not math.isfinite(seconds) or seconds <= 0 for seconds in args.compare_wait_seconds
     )):
         parser.error("--compare-wait-seconds requires two distinct, finite positive budgets")
+    if args.tts_text is None:
+        if args.compare_wav_segmentation:
+            args.tts_text = LONG_WAV_TEXT
+        else:
+            args.tts_text = STREAM_TEXT if args.compare_stream_flow_steps else TTS_TEXT
     args.tts_text = args.tts_text.strip()
     if not 1 <= len(args.tts_text) <= 1000:
         parser.error("--tts-text requires 1 to 1000 characters")
+    if args.compare_wav_segmentation and len(args.tts_text) < 48:
+        parser.error("--compare-wav-segmentation requires text with at least 48 characters and punctuation")
     sys.path.insert(0, str(args.app_dir.resolve()))
     os.environ["TTS_PRELOAD"] = "1"
     os.environ.setdefault("MODELSCOPE_CACHE", str(ROOT / "venv" / "modelscope-cache"))
@@ -338,33 +520,19 @@ def main():
     }.items():
         os.environ.setdefault(variable, str(ROOT / "models" / directory))
 
-    server = uvicorn.Server(uvicorn.Config("app.main:app", access_log=False))
-    stages = StageRecords()
-    logger = logging.getLogger("uvicorn.error.service")
-    logger.addHandler(stages)
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        port = listener.getsockname()[1]
-        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = monotonic() + 320
-            while thread.is_alive() and not server.started and monotonic() < deadline:
-                sleep(0.2)
-            if not server.started:
-                raise RuntimeError("The API did not become ready")
+    if args.compare_stream_flow_steps:
+        report = compare_flow_steps(args)
+    else:
+        with benchmark_server() as (port, stages):
             report = run(args, port, stages)
-            encoded = json.dumps(report, indent=2)
-            if args.report:
-                args.report.parent.mkdir(parents=True, exist_ok=True)
-                args.report.write_text(encoded + "\n", encoding="utf-8")
-            print(encoded, flush=True)
-            if any(entry["status"] not in (200, 202, 503) or entry["outcome"] in ("job_failed", "job_poll_timeout")
-                   for entry in report["results"]):
-                raise RuntimeError("The mixed load returned an unexpected HTTP status or an incomplete ASR job")
-        finally:
-            server.should_exit = True
-            thread.join(35)
-            logger.removeHandler(stages)
+    encoded = json.dumps(report, indent=2)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(encoded + "\n", encoding="utf-8")
+    print(encoded, flush=True)
+    if any(entry["status"] not in (200, 202, 503) or entry["outcome"] in ("job_failed", "job_poll_timeout")
+           for entry in report["results"]):
+        raise RuntimeError("The benchmark returned an unexpected HTTP status or an incomplete ASR job")
 
 
 if __name__ == "__main__":

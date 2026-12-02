@@ -1,3 +1,5 @@
+import io
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -10,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import anyio
 import torch
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from app import request_limits
@@ -327,6 +330,107 @@ class ASRTests(TestCase):
 
 
 class TTSTests(TestCase):
+    def test_disconnected_segmented_wav_skips_the_remaining_audio(self):
+        first_started = Event()
+        disconnected = Event()
+        model = Mock(execution_seconds=120)
+        model.tts_retry_after.return_value = 0
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+
+        def synthesize(operation, **arguments):
+            if operation == "tts_prepare":
+                return ["第一段。", "第二段。"]
+            self.assertEqual(arguments["text"], "第一段。")
+            first_started.set()
+            self.assertTrue(disconnected.wait(2))
+            return {"audio": b"first segment"}
+
+        async def receive():
+            while not first_started.is_set():
+                await anyio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def exchange():
+            with anyio.fail_after(3):
+                return await tts_routes.synthesize_audio(
+                    tts_routes.TTSRequest(text="长文本" * 20), Request({"type": "http"}, receive),
+                )
+
+        model.call.side_effect = synthesize
+        with (
+            patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, TTS_WAV_SEGMENTED=True, worker=model),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+            patch.object(tts_routes, "Event", return_value=disconnected),
+        ):
+            response = anyio.run(exchange)
+        self.assertEqual(response.status_code, 499)
+        self.assertEqual(response.body, b"")
+        self.assertEqual(model.call.call_count, 2)
+        with inference_slot():
+            pass
+
+    def test_wav_disconnect_removes_waiting_request_before_model_admission(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=5)
+        model = Mock()
+        model.tts_retry_after.return_value = 0
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+
+        async def receive():
+            while True:
+                with queue._ready:
+                    if queue._waiting:
+                        return {"type": "http.disconnect"}
+                await anyio.sleep(0.01)
+
+        async def exchange():
+            with queue.slot(), anyio.fail_after(2):
+                response = await tts_routes.synthesize_audio(
+                    tts_routes.TTSRequest(text="你好"), Request({"type": "http"}, receive),
+                )
+                self.assertEqual(response.status_code, 499)
+                self.assertFalse(queue._waiting)
+
+        with (
+            patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, worker=model, inference_slot=queue.slot),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+        ):
+            anyio.run(exchange)
+        model.call.assert_not_called()
+
+    def test_segmented_wav_preserves_sample_order_format_and_speed(self):
+        def make_wav(frames):
+            output = io.BytesIO()
+            with wave.open(output, "wb") as audio:
+                audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                audio.writeframes(frames)
+            return output.getvalue()
+
+        first, second = b"\x01\x00", b"\x02\x00"
+        segments = ["第一段。", "第二段。"]
+        model = Mock(execution_seconds=120)
+        model.tts_retry_after.return_value = 0
+        model.call.side_effect = [segments, {"audio": make_wav(first)}, {"audio": make_wav(second)}]
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+        with (
+            patch("app.main.worker", model),
+            patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, TTS_WAV_SEGMENTED=True, worker=model),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+            TestClient(app) as client,
+        ):
+            response = client.post("/api/v1/tts/synthesize/audio", json={"text": "长文本" * 20, "speed": 1.25})
+        self.assertEqual(response.status_code, 200)
+        with wave.open(io.BytesIO(response.content), "rb") as audio:
+            self.assertEqual(audio.getparams()[:4], (1, 2, 24000, 2))
+            self.assertEqual(audio.readframes(audio.getnframes()), first + second)
+        prepared, first_call, second_call = model.call.call_args_list
+        self.assertEqual(prepared.args, ("tts_prepare",))
+        self.assertEqual([item.kwargs["text"] for item in (first_call, second_call)], segments)
+        self.assertTrue(all(item.kwargs["prepared"] and item.kwargs["speed"] == 1.25
+                            for item in (first_call, second_call)))
+        self.assertFalse(first_call.kwargs["reset_tts_timeouts"])
+        self.assertTrue(second_call.kwargs["reset_tts_timeouts"])
+        self.assertEqual(first_call.kwargs["deadline"], second_call.kwargs["deadline"])
+
     def test_disconnect_before_headers_is_logged_as_client_closed(self):
         async def receive():
             return {"type": "http.disconnect"}

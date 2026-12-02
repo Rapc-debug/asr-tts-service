@@ -1,17 +1,19 @@
 """TTS endpoints."""
 
+import io
 import logging
 import math
 import os
+import wave
 from contextlib import closing, contextmanager
 from threading import Event
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from anyio import (
     BrokenResourceError, ClosedResourceError, EndOfStream, WouldBlock,
     create_memory_object_stream, create_task_group, fail_after, from_thread,
 )
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -19,7 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from app.inference import inference_slot
 from app.telemetry import measure_stage, record_duration, record_stage
 from app.tts.service import (
-    COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, speaker_references,
+    COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, TTS_WAV_SEGMENTED, WAV_SEGMENT_MIN_CHARS, speaker_references,
 )
 from app.worker import ModelFailure, TTSOnCooldown, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, worker
 
@@ -106,11 +108,10 @@ def _tts_errors():
         raise HTTPException(status_code=500, detail="语音合成失败") from exc
 
 
-def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
-    text, speaker = _validate_request(request)
-    with inference_slot(kind="tts"), _tts_errors(), measure_stage("tts_inference"):
+def _call_synthesis(**arguments) -> dict:
+    with measure_stage("tts_inference"):
         started = perf_counter()
-        result = worker.call("tts", text=text, speaker=speaker, speed=request.speed, include_audio=include_audio)
+        result = worker.call("tts", **arguments)
         elapsed = (perf_counter() - started) * 1000
         for stage, duration in result.pop("_timings", {}).items():
             record_duration(stage, duration)
@@ -118,6 +119,63 @@ def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
         if worker_ms is not None:
             record_duration("tts_ipc_overhead", max(0, elapsed - worker_ms))
         return result
+
+
+def _join_wav(parts: list[bytes]) -> bytes:
+    if not parts:
+        raise ModelFailure("TTS returned no WAV segments")
+    if len(parts) == 1:
+        return parts[0]
+    output = io.BytesIO()
+    with wave.open(output, "wb") as joined:
+        audio_format = None
+        for part in parts:
+            with wave.open(io.BytesIO(part), "rb") as source:
+                current_format = source.getparams()[:3]
+                if audio_format is None:
+                    audio_format = current_format
+                    joined.setparams(source.getparams())
+                elif current_format != audio_format:
+                    raise ModelFailure("TTS audio format changed between segments")
+                frame_count = source.getnframes()
+                frames = source.readframes(frame_count)
+                if len(frames) != frame_count * source.getnchannels() * source.getsampwidth():
+                    raise ModelFailure("TTS returned an incomplete WAV segment")
+                joined.writeframesraw(frames)
+    return output.getvalue()
+
+
+def _check_wav_client(stop: Event | None):
+    if stop is not None and stop.is_set():
+        raise HTTPException(status_code=499, detail="客户端已断开")
+
+
+def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None = None) -> dict:
+    text, speaker = _validate_request(request)
+    arguments = {"text": text, "speaker": speaker, "speed": request.speed, "include_audio": include_audio}
+    with _tts_errors():
+        if (TTS_WAV_SEGMENTED and include_audio and len(text) >= WAV_SEGMENT_MIN_CHARS
+                and not ("<|" in text and "|>" in text)):
+            parts = []
+            with inference_slot(kind="tts", resumable=True, stop=stop) as checkpoint:
+                _check_wav_client(stop)
+                deadline = monotonic() + worker.execution_seconds
+                segments = worker.call("tts_prepare", text=text, deadline=deadline)
+                for index, segment in enumerate(segments):
+                    _check_wav_client(stop)
+                    if index and not checkpoint(deadline):
+                        _check_wav_client(stop)
+                        raise WorkerRequestTimeout("WAV expired while waiting to resume")
+                    _check_wav_client(stop)
+                    parts.append(_call_synthesis(
+                        **{**arguments, "text": segment}, prepared=True, deadline=deadline,
+                        reset_tts_timeouts=index == len(segments) - 1,
+                    )["audio"])
+            _check_wav_client(stop)
+            return {"audio": _join_wav(parts)}
+        with inference_slot(kind="tts", stop=stop):
+            _check_wav_client(stop)
+            return _call_synthesis(**arguments)
 
 
 def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):
@@ -226,8 +284,27 @@ def synthesize_speech(request: TTSRequest):
 
 
 @router.post("/synthesize/audio")
-def synthesize_audio(request: TTSRequest):
-    result = _synthesize(request, include_audio=True)
+async def synthesize_audio(request: TTSRequest, connection: Request):
+    disconnected = Event()
+
+    async def watch_disconnect():
+        while (await connection.receive())["type"] != "http.disconnect":
+            pass
+        disconnected.set()
+
+    error = None
+    async with create_task_group() as group:
+        group.start_soon(watch_disconnect)
+        try:
+            result = await run_in_threadpool(_synthesize, request, include_audio=True, stop=disconnected)
+        except Exception as exc:
+            error = exc
+        finally:
+            group.cancel_scope.cancel()
+    if disconnected.is_set():
+        return Response(status_code=499)
+    if error is not None:
+        raise error
     return Response(
         result["audio"], media_type="audio/wav",
         headers={"Content-Disposition": "attachment; filename=tts_output.wav"},

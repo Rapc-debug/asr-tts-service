@@ -43,6 +43,16 @@ def _observe_call(original, progress, name):
     return observed
 
 
+def _set_stream_flow_steps(original, steps):
+    @wraps(original)
+    def decode(*args, **kwargs):
+        if kwargs.get("streaming"):
+            kwargs["n_timesteps"] = steps
+        return original(*args, **kwargs)
+
+    return decode
+
+
 def _check_stop(deadline, canceled):
     if canceled is not None and canceled():
         raise SynthesisCanceled
@@ -67,7 +77,7 @@ def _stop_token_iterator(original, stop, deadline, canceled):
 
 
 @contextmanager
-def observe_synthesis(model, progress, *, deadline=None, canceled=None):
+def observe_synthesis(model, progress, *, deadline=None, canceled=None, stream_flow_steps=10):
     failures = {}
     sessions = set()
     token_threads = set()
@@ -124,6 +134,9 @@ def observe_synthesis(model, progress, *, deadline=None, canceled=None):
         (model.flow, "inference", _observe_call(model.flow.inference, progress, "tts_flow")),
         (model.hift, "inference", _observe_call(model.hift.inference, progress, "tts_vocoder")),
     ]
+    if stream_flow_steps != 10:
+        decoder = model.flow.decoder
+        stages.append((decoder, "forward", _set_stream_flow_steps(decoder.forward, stream_flow_steps)))
     llm = getattr(model, "llm", None)
     for name in ("inference", "inference_bistream"):
         generate = getattr(llm, name, None)

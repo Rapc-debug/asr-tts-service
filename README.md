@@ -185,9 +185,13 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 
 **响应**: audio/wav 文件
 
+设置 `TTS_WAV_SEGMENTED=1` 后，48 字及以上的文本可在合适的标点处切分。每段完成后，如果已有请求排队，整段合成会先让出推理槽，随后继续合成并返回一个 WAV。分段可能改变语句停顿。客户端断线会取消排队。分段合成会在当前段结束时跳过后续片段。首次获得推理槽后的总时限包含分段间的等待。
+
 #### POST /api/v1/tts/synthesize/stream
 
 流式合成。请求字段与 WAV 接口相同，语速支持 `1.0`。首块音频就绪后，接口开始传输原始 PCM，可边接收边播放。响应头 `X-Audio-Format`、`X-Audio-Sample-Rate` 和 `X-Audio-Channels` 给出 `s16le`、采样率和声道数。当前模型输出 24 kHz 单声道。HTTP 分块边界可以落在两个采样字节之间，播放器需要保留余下的字节。
+
+实时配置可以用 `TTS_STREAM_FLOW_STEPS=8` 减少流式音频块的声学迭代。整段 WAV 和流式收尾仍使用模型原有的 10 步。降低步数可能改变音质，建议先用实际业务文本试听。
 
 ```bash
 curl --no-buffer -H 'Content-Type: application/json' \
@@ -286,6 +290,8 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | TTS_PRELOAD | 0 | 设为 1 后启动时加载并预热 TTS |
 | TTS_MAX_BODY_BYTES | 16384 | TTS 合成 JSON 请求体字节上限 |
 | TTS_STREAM_WRITE_SECONDS | 10 | 流式 TTS 单次向客户端写入的时限（秒） |
+| TTS_STREAM_FLOW_STEPS | 10 | 非收尾流式音频块的声学迭代步数，范围 6–10 |
+| TTS_WAV_SEGMENTED | 0 | 设为 1 后，长 WAV 在可用的语句边界允许排队请求先执行 |
 | INFERENCE_MAX_WAITERS | 3 | 每个进程允许等待的请求数 |
 | INFERENCE_WAIT_SECONDS | 8 | 请求等待推理槽的最长时间（秒） |
 | INFERENCE_INTERACTIVE_GRACE_SECONDS | 0 | 启用流式优先时，空闲队列为同时到达的短 ASR 保留的时间（秒） |
@@ -324,6 +330,18 @@ GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并
 用 `--medium-mode async` 也把中等录音改为异步。`--medium-mode compare` 在同一轮预热后交替测试中等录音的同步和异步提交方式，`--rounds` 表示每种方式的轮数。两种方式使用相同音频、GPU 和队列配置。对于批量上传，可直接使用异步接口保留任务 ID，按 `Retry-After` 轮询结果。
 
 固定中等录音走 `sync` 或 `async` 后，可用 `--compare-short-asr` 在同一个已预热的服务上交替比较普通调度和短录音优先。报告按策略统计完成数、各类超时和延迟。
+
+使用 `--compare-wav-segmentation` 在同一个预热服务上交替测试两种 WAV 模式。脚本等长 WAV 进入推理后，再提交一条短转写和一条异步转写。报告记录 WAV 片段数、让槽后等待时间和转写完成情况。可用 `--tts-text` 指定含标点的长文本，并用 `--short-wav` 指定短录音。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py .\audio\smoke-asr.wav --compare-wav-segmentation --rounds 3 --report .\tmp\benchmark-wav-segmentation.json
+```
+
+使用 `--compare-stream-flow-steps` 会分别启动并预热两个配置，在同一台机器和同一条文本上记录首块音频、首次声学转换和总耗时。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py --compare-stream-flow-steps 10 8 --rounds 3 --report .\tmp\benchmark-stream-flow.json
+```
 
 用 `--compare-wait-seconds 6 8` 在同一次预热后交替比较两种同步排队上限。`--rounds` 表示每种上限的轮数。对比时保持录音、TTS 文本和并发数一致，结合完成数和成功请求的端到端 P95 判断。异步任务收到 `202` 后，压测会继续等到任务完成，再计入完成数。可用 `--tts-text` 模拟实际业务的合成文本。
 

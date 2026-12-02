@@ -216,3 +216,61 @@ class InferenceQueueTests(TestCase):
                 self.assertEqual(busy.exception.status_code, 503)
                 self.assertFalse(wav.done())
             self.assertEqual(wav.result(timeout=1), "admitted")
+
+    def test_wave_checkpoint_preserves_its_admission_and_lets_waiting_asr_run(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=2)
+        order = []
+
+        def recognize():
+            with queue.slot(kind="asr", short_asr=True):
+                order.append("asr")
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with queue.slot(kind="tts", resumable=True) as checkpoint:
+                order.append("first wav segment")
+                pending = workers.submit(recognize)
+                self._wait_until_queued(queue, 1)
+                self.assertTrue(checkpoint(monotonic() + 2))
+                order.append("next wav segment")
+            pending.result(timeout=2)
+        self.assertEqual(order, ["first wav segment", "asr", "next wav segment"])
+
+    def test_expired_wave_checkpoint_does_not_release_another_requests_slot(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=2)
+        release = Event()
+        asr_active = Event()
+
+        def recognize():
+            with queue.slot(kind="asr", short_asr=True):
+                asr_active.set()
+                self.assertTrue(release.wait(2))
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            try:
+                with queue.slot(kind="tts", resumable=True) as checkpoint:
+                    pending = workers.submit(recognize)
+                    self._wait_until_queued(queue, 1)
+                    self.assertFalse(checkpoint(monotonic() + 0.3))
+                self.assertTrue(asr_active.is_set())
+                self.assertTrue(queue._active)
+                self.assertFalse(queue._waiting)
+            finally:
+                release.set()
+            pending.result(timeout=2)
+
+    def test_wave_checkpoint_also_gives_a_waiting_background_job_a_turn(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=2, foreground_burst=3)
+        order = []
+
+        def recognize():
+            with queue.slot(kind="asr", background=True):
+                order.append("background asr")
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with queue.slot(kind="tts", resumable=True) as checkpoint:
+                pending = workers.submit(recognize)
+                self._wait_until_queued(queue, 1)
+                self.assertTrue(checkpoint(monotonic() + 2))
+                order.append("next wav segment")
+            pending.result(timeout=2)
+        self.assertEqual(order, ["background asr", "next wav segment"])
