@@ -196,7 +196,7 @@ curl --no-buffer -H 'Content-Type: application/json' \
 ffmpeg -f s16le -ar 24000 -ac 1 -i tts.pcm tts.wav
 ```
 
-首块音频前的错误仍返回 JSON 和相应的 HTTP 状态码。传输开始后发生故障时，连接会提前结束，客户端应将截断当作未完成。每次写入客户端默认最多等待 10 秒，待发送缓冲区最多保留 8 块音频。客户端断开、写入超时或缓冲区满时结束该连接，服务继续收完当前模型响应并释放 GPU。模型本身超时仍会触发推理进程恢复。
+首块音频前的错误仍返回 JSON 和相应的 HTTP 状态码。传输开始后发生故障时，连接会提前结束，客户端应将截断当作未完成。每次写入客户端默认最多等待 10 秒，待发送缓冲区最多保留 8 块音频。客户端在排队时断开会取消等待。模型已开始合成时，客户端断开、写入超时或缓冲区满会通知模型在安全边界停止。模型清理当前请求后才释放推理槽，超过硬截止时仍会触发进程恢复。
 
 #### GET /api/v1/tts/speakers
 获取已配置的说话人列表。读取列表无需加载合成模型。
@@ -231,7 +231,16 @@ ASR 的文件复制与 FFmpeg 解码占用独立的 CPU 预处理槽，默认可
 
 同步和流式接口使用前台队列，默认最多 3 个等待名额，每个最多等待 8 秒。预处理繁忙、推理队列已满或等待超时时响应 HTTP 503，并返回 `Retry-After: 1`。需要在 6 秒后更早返回繁忙时，可设 `INFERENCE_WAIT_SECONDS=6`。将同步等待时间或长度设为 0 可以关闭同步排队。GPU 部署使用一个 Uvicorn worker。
 
-模型运行在独立的子进程中。推理默认最多执行 120 秒，超时请求返回 HTTP 504，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
+模型运行在独立的子进程中。推理默认最多执行 120 秒，超时请求返回 HTTP 504。整段 WAV 合成接近截止时会尝试在 token 生成或声学转换前的安全边界退出，成功退出后原进程可继续处理请求。超过硬截止时，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
+
+实时对话部署可设置 `INFERENCE_INTERACTIVE_GRACE_SECONDS=0.12`。空闲时，新来的 TTS 可短暂等待尚在解码的短 ASR。队列中，流式合成可以有条件地优先于已等待的整段合成，连续最多一次。已经开始的推理会继续执行。异步转写与实时对话同时运行时，可将 `INFERENCE_FOREGROUND_BURST` 设为 1，让已在等待的后台任务更早获得推理槽。整段合成可以单独增加等待时限，流式合成和同步 ASR 继续使用 `INFERENCE_WAIT_SECONDS`。
+
+```powershell
+$env:INFERENCE_INTERACTIVE_GRACE_SECONDS = "0.12"
+$env:INFERENCE_FOREGROUND_BURST = "1"
+$env:INFERENCE_FULL_TTS_WAIT_SECONDS = "36"
+.\scripts\start-local.ps1
+```
 
 恢复期间，`/health` 和 `/api/v1/asr/health` 返回 503，`/live` 仍返回 200。`/health` 提供当前恢复次数 `recovery_attempt`。重试耗尽时，`/live` 返回 HTTP 503 和 `restart_required`，可以用作部署端的存活探针。
 
@@ -241,7 +250,7 @@ ASR 的文件复制与 FFmpeg 解码占用独立的 CPU 预处理槽，默认可
 
 默认首次合成时加载 TTS。对首次响应有要求时，可在启动前将 `TTS_PRELOAD` 设为 `1`，把模型加载和一次短句合成提前到服务启动阶段。TTS 初始化失败时，ASR 仍可使用。再次尝试加载前至少间隔 15 秒。
 
-默认情况下，TTS 在 5 分钟内连续超时两次，就会暂停接收 TTS 请求。模型恢复成功后开始计算 120 秒冷却。状态保存在 API 进程中，模型子进程重建后仍有效。冷却期间 TTS 请求直接返回 503 和 `Retry-After`，ASR 可继续使用。一次成功合成会清除超时计数。
+默认情况下，TTS 在 5 分钟内连续两次超过硬截止，就会暂停接收 TTS 请求。模型恢复成功后开始计算 120 秒冷却。状态保存在 API 进程中，模型子进程重建后仍有效。冷却期间 TTS 请求直接返回 503 和 `Retry-After`，ASR 可继续使用。一次成功合成会清除超时计数。
 
 `GET /api/v1/tts/ready` 在 TTS 就绪时返回 HTTP 200 和 `{"status":"ready"}`。依赖缺失、尚未加载、正在加载、初始化失败、进程恢复或冷却时返回 HTTP 503，并提供对应状态 `disabled`、`cold`、`loading`、`failed`、`recovering` 或 `cooldown`。就绪检查不加载模型，也不占推理槽。
 
@@ -279,6 +288,8 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | TTS_STREAM_WRITE_SECONDS | 10 | 流式 TTS 单次向客户端写入的时限（秒） |
 | INFERENCE_MAX_WAITERS | 3 | 每个进程允许等待的请求数 |
 | INFERENCE_WAIT_SECONDS | 8 | 请求等待推理槽的最长时间（秒） |
+| INFERENCE_INTERACTIVE_GRACE_SECONDS | 0 | 启用流式优先时，空闲队列为同时到达的短 ASR 保留的时间（秒） |
+| INFERENCE_FULL_TTS_WAIT_SECONDS | 跟随 `INFERENCE_WAIT_SECONDS` | 整段 TTS 接口的排队时限（秒） |
 | INFERENCE_FOREGROUND_BURST | 3 | 后台任务等待期间允许优先执行的前台请求数，设为 0 时后台优先 |
 | INFERENCE_SHORT_ASR_BURST | 2 | 前台 TTS 等待期间可连续优先执行的短 ASR 数，设为 0 时关闭短录音优先 |
 | INFERENCE_STARTUP_SECONDS | 180 | 模型子进程 ASR 启动时限（秒） |

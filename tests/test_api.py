@@ -16,10 +16,13 @@ from app import request_limits
 from app.api import asr_routes, tts_routes
 from app.asr import service as asr
 from app.asr.jobs import ASRJobs
-from app.inference import inference_slot
+from app.inference import InferenceQueue, inference_slot
 from app.main import app
+from app.telemetry import RequestTelemetry
 from app.tts import service as tts
-from app.worker import InferenceWorker, ModelFailure, WorkerHealth, WorkerTimeout, WorkerUnavailable
+from app.worker import (
+    InferenceWorker, ModelFailure, WorkerHealth, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable,
+)
 
 
 class ASRTests(TestCase):
@@ -324,6 +327,34 @@ class ASRTests(TestCase):
 
 
 class TTSTests(TestCase):
+    def test_disconnect_before_headers_is_logged_as_client_closed(self):
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(_message):
+            self.fail("The disconnected client received a response")
+
+        async def abandoned(_scope, read, _send):
+            self.assertEqual(await read(), {"type": "http.disconnect"})
+
+        with self.assertLogs("uvicorn.error.service") as captured:
+            anyio.run(RequestTelemetry(abandoned), {"type": "http", "method": "POST"}, receive, send)
+        self.assertTrue(any("stage=http method=POST" in line and "status=499" in line for line in captured.output))
+
+    def test_wav_timeout_after_a_safe_stop_asks_the_client_to_shorten_the_text(self):
+        model = Mock()
+        model.tts_retry_after.return_value = 0
+        model.call.side_effect = WorkerRequestTimeout
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+        with (
+            patch("app.main.worker", model), patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, worker=model),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+            TestClient(app) as client,
+        ):
+            response = client.post("/api/v1/tts/synthesize/audio", json={"text": "你好"})
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual(response.json(), {"detail": "语音合成超时，请缩短文本后重试"})
+
     def test_readiness_reports_state_without_loading_model(self):
         model = Mock()
         model.health.return_value = WorkerHealth(state="ready", tts="cold")
@@ -501,6 +532,36 @@ class TTSTests(TestCase):
 
         anyio.run(exchange)
         self.assertTrue(released.is_set())
+
+    def test_stream_disconnect_removes_its_waiter_before_model_admission(self):
+        queue = InferenceQueue(max_waiters=1, wait_seconds=5)
+        model = Mock()
+        model.tts_retry_after.return_value = 0
+        reference = tts.SpeakerReference("测试音色", "中文", Path("test.wav"), "你好")
+
+        async def exchange():
+            async def receive():
+                while True:
+                    with queue._ready:
+                        if queue._waiting:
+                            break
+                    await anyio.sleep(0.01)
+                return {"type": "http.disconnect"}
+
+            async def send(_message):
+                self.fail("The disconnected request sent a response")
+
+            response = tts_routes.synthesize_stream(tts_routes.TTSRequest(text="你好"))
+            with queue.slot(), anyio.fail_after(2):
+                await response({"type": "http"}, receive, send)
+                self.assertFalse(queue._waiting)
+
+        with (
+            patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, worker=model, inference_slot=queue.slot),
+            patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
+        ):
+            anyio.run(exchange)
+        model.stream.assert_not_called()
 
     def test_slow_stream_delivery_does_not_trigger_worker_recovery(self):
         runtime = InferenceWorker(startup_seconds=1, execution_seconds=0.3)

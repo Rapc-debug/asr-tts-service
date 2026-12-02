@@ -72,7 +72,15 @@ class RequestTelemetry:
         identifier = uuid4().hex
         token = request_id.set(identifier)
         started = perf_counter()
-        status = 500
+        status = None
+        disconnected = False
+
+        async def track_disconnect():
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected = True
+            return message
 
         async def add_request_id(message):
             nonlocal status
@@ -82,9 +90,11 @@ class RequestTelemetry:
             await send(message)
 
         try:
-            await self.app(scope, receive, add_request_id)
+            await self.app(scope, track_disconnect, add_request_id)
         finally:
             route = getattr(scope.get("route"), "path", "-")
+            if status is None:
+                status = 499 if disconnected else 500
             logger.info(
                 "request_id=%s stage=http method=%s route=%s status=%s duration_ms=%.1f",
                 identifier, scope["method"], route, status, (perf_counter() - started) * 1000,

@@ -162,3 +162,57 @@ class InferenceQueueTests(TestCase):
             tts.result(timeout=3)
             asr.result(timeout=3)
         self.assertEqual(order, ["tts", "asr"])
+
+    def test_interactive_grace_lets_short_asr_enter_before_simultaneous_tts(self):
+        queue = InferenceQueue(max_waiters=3, wait_seconds=3, interactive_grace=0.5)
+        order = []
+
+        def execute(label, **kwargs):
+            with queue.slot(**kwargs):
+                order.append(label)
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            wav = workers.submit(execute, "wav", kind="tts")
+            self._wait_until_queued(queue, 1)
+            stream = workers.submit(execute, "stream", kind="tts", streaming=True)
+            self._wait_until_queued(queue, 2)
+            short = workers.submit(execute, "asr", kind="asr", short_asr=True)
+            for future in (short, stream, wav):
+                future.result(timeout=3)
+        self.assertEqual(order, ["asr", "stream", "wav"])
+
+    def test_interactive_stream_bypasses_waiting_wav_once(self):
+        queue = InferenceQueue(max_waiters=3, wait_seconds=3, interactive_grace=0.12)
+        order = []
+
+        def execute(label, streaming):
+            with queue.slot(kind="tts", streaming=streaming):
+                order.append(label)
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            with queue.slot():
+                pending = []
+                for index, (label, streaming) in enumerate((("wav", False), ("stream1", True), ("stream2", True)), 1):
+                    pending.append(workers.submit(execute, label, streaming))
+                    self._wait_until_queued(queue, index)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, ["stream1", "wav", "stream2"])
+
+    def test_full_tts_wait_budget_does_not_extend_streaming_wait(self):
+        queue = InferenceQueue(max_waiters=2, wait_seconds=0.05, full_tts_wait_seconds=2)
+
+        def execute(streaming):
+            with queue.slot(kind="tts", streaming=streaming):
+                return "admitted"
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            with queue.slot():
+                wav = workers.submit(execute, False)
+                self._wait_until_queued(queue, 1)
+                stream = workers.submit(execute, True)
+                with self.assertRaises(HTTPException) as busy:
+                    stream.result(timeout=1)
+                self.assertEqual(busy.exception.status_code, 503)
+                self.assertFalse(wav.done())
+            self.assertEqual(wav.result(timeout=1), "admitted")

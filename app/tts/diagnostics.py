@@ -3,9 +3,18 @@
 from contextlib import ExitStack, closing, contextmanager
 from functools import wraps
 from threading import Event, current_thread
+from time import monotonic
 
 
 class TokenGenerationError(RuntimeError):
+    pass
+
+
+class SynthesisDeadlineExceeded(TimeoutError):
+    pass
+
+
+class SynthesisCanceled(RuntimeError):
     pass
 
 
@@ -34,11 +43,19 @@ def _observe_call(original, progress, name):
     return observed
 
 
-def _stop_token_iterator(original, stop):
+def _check_stop(deadline, canceled):
+    if canceled is not None and canceled():
+        raise SynthesisCanceled
+    if deadline is not None and monotonic() >= deadline:
+        raise SynthesisDeadlineExceeded
+
+
+def _stop_token_iterator(original, stop, deadline, canceled):
     @wraps(original)
     def generate(*args, **kwargs):
         with closing(original(*args, **kwargs)) as tokens:
             while not stop.is_set():
+                _check_stop(deadline, canceled)
                 try:
                     token = next(tokens)
                 except StopIteration:
@@ -50,7 +67,7 @@ def _stop_token_iterator(original, stop):
 
 
 @contextmanager
-def observe_synthesis(model, progress):
+def observe_synthesis(model, progress, *, deadline=None, canceled=None):
     failures = {}
     sessions = set()
     token_threads = set()
@@ -77,7 +94,7 @@ def observe_synthesis(model, progress):
                 run_tokens(*args)
         except Exception as exc:
             with model.lock:
-                failures[session] = type(exc).__name__
+                failures[session] = type(exc)
                 # Wake the streaming loop. The conversion hook reports the failure
                 # before the model uses any incomplete tokens.
                 model.llm_end_dict[session] = True
@@ -88,11 +105,14 @@ def observe_synthesis(model, progress):
     def check_tokens(request):
         with model.lock:
             failure = failures.get(request)
+        if failure in (SynthesisDeadlineExceeded, SynthesisCanceled):
+            raise failure
         if failure is not None:
-            raise TokenGenerationError(f"CosyVoice2 token generation failed: {failure}")
+            raise TokenGenerationError(f"CosyVoice2 token generation failed: {failure.__name__}")
 
     def tokens_to_waveform(*args, uuid, **kwargs):
         check_tokens(uuid)
+        _check_stop(deadline, canceled)
         result = convert_tokens(*args, uuid=uuid, **kwargs)
         check_tokens(uuid)
         return result
@@ -108,7 +128,7 @@ def observe_synthesis(model, progress):
     for name in ("inference", "inference_bistream"):
         generate = getattr(llm, name, None)
         if generate is not None:
-            stages.append((llm, name, _stop_token_iterator(generate, closed)))
+            stages.append((llm, name, _stop_token_iterator(generate, closed, deadline, canceled)))
     with ExitStack() as restore, phase(progress, "tts_generate"):
         for owner, attribute, wrapper in stages:
             original = getattr(owner, attribute)

@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,26 +10,38 @@ from unittest.mock import Mock, patch
 
 from app.telemetry import request_id
 from app.worker import (
-    InferenceWorker, ModelFailure, TTSOnCooldown, WorkerHealth, WorkerNotReady,
-    WorkerTimeout, WorkerUnavailable, _progress_sender,
+    STREAM_CANCEL, InferenceWorker, ModelFailure, TTSOnCooldown, WorkerHealth, WorkerNotReady,
+    WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, _progress_sender,
 )
 
 
 def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
     with connection:
         while True:
-            operation, arguments, _ = connection.recv()
+            operation, arguments, identifier = connection.recv()
+            if operation == STREAM_CANCEL:
+                continue
             if operation == "tts" and arguments.get("diagnostic_hang"):
                 for phase, event in (("tts_tokens", "started"), ("tts_flow", "started"),
                                      ("tts_flow", "finished"), ("tts_vocoder", "started")):
                     connection.send(("progress", (phase, event), None))
                 sleep(60)
+            if operation == "tts" and arguments.get("stop_at_deadline"):
+                sleep(max(0, arguments["deadline"] - monotonic()))
+                connection.send(("deadline", None, "ready"))
+                continue
             if operation == "hang" or operation == "tts" and arguments.get("hang"):
                 sleep(60)
             if operation == "exit":
                 os._exit(7)
             if operation == "tts_stream":
                 connection.send(("progress", ("tts_tokens", "started"), None))
+                if arguments.get("wait_for_cancel"):
+                    if arguments.get("emit_chunk"):
+                        connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
+                    assert connection.recv() == (STREAM_CANCEL, {}, identifier)
+                    connection.send(("canceled", None, "ready"))
+                    continue
                 connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
                 if arguments.get("token_error"):
                     connection.send(("progress", ("tts_tokens", "RuntimeError"), None))
@@ -181,6 +194,37 @@ class WorkerTests(TestCase):
         self.assertEqual(next(stream), (24000, b"\x01\x00"))
         with self.assertRaisesRegex(ModelFailure, "TokenGenerationError"):
             next(stream)
+        self.assertEqual(runtime.call("asr"), pid)
+        self.assertEqual(runtime.tts_retry_after(), 0)
+
+    def test_active_stream_is_canceled_before_and_after_first_audio_without_restart(self):
+        runtime = InferenceWorker(startup_seconds=20, execution_seconds=2, target=fake_model_process)
+        self.addCleanup(runtime.close)
+        runtime.start()
+        pid = runtime.call("pid")
+
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(list, runtime.stream(stop=stop, wait_for_cancel=True))
+            stop.set()
+            self.assertEqual(pending.result(timeout=1), [])
+        self.assertEqual(runtime.call("asr"), pid)
+
+        stream = runtime.stream(wait_for_cancel=True, emit_chunk=True)
+        self.assertEqual(next(stream), (24000, b"\x01\x00"))
+        stream.close()
+        self.assertEqual(runtime.call("asr"), pid)
+        self.assertEqual(runtime.tts_retry_after(), 0)
+
+    def test_cooperative_wav_timeout_does_not_restart_worker_or_trigger_cooldown(self):
+        runtime = InferenceWorker(
+            startup_seconds=20, execution_seconds=1.5, target=fake_model_process, tts_timeout_threshold=1,
+        )
+        self.addCleanup(runtime.close)
+        runtime.start()
+        pid = runtime.call("pid")
+        with self.assertRaises(WorkerRequestTimeout):
+            runtime.call("tts", include_audio=True, stop_at_deadline=True)
         self.assertEqual(runtime.call("asr"), pid)
         self.assertEqual(runtime.tts_retry_after(), 0)
 

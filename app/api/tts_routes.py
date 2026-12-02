@@ -4,6 +4,7 @@ import logging
 import math
 import os
 from contextlib import closing, contextmanager
+from threading import Event
 from time import perf_counter
 
 from anyio import (
@@ -20,7 +21,7 @@ from app.telemetry import measure_stage, record_duration, record_stage
 from app.tts.service import (
     COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, speaker_references,
 )
-from app.worker import ModelFailure, TTSOnCooldown, WorkerTimeout, WorkerUnavailable, worker
+from app.worker import ModelFailure, TTSOnCooldown, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, worker
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/tts", tags=["TTS"])
@@ -93,6 +94,8 @@ def _validate_request(request: TTSRequest) -> tuple[str, str]:
 def _tts_errors():
     try:
         yield
+    except WorkerRequestTimeout as exc:
+        raise HTTPException(status_code=504, detail="语音合成超时，请缩短文本后重试") from exc
     except WorkerTimeout as exc:
         raise HTTPException(status_code=504, detail="语音合成超时，推理进程正在恢复") from exc
     except TTSOnCooldown as exc:
@@ -117,12 +120,16 @@ def _synthesize(request: TTSRequest, *, include_audio: bool) -> dict:
         return result
 
 
-def _stream_pcm(text: str, speaker: str):
+def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):
     started = perf_counter()
-    with inference_slot(kind="tts"), _tts_errors(), measure_stage("tts_stream"):
-        with closing(worker.stream(text=text, speaker=speaker)) as chunks:
+    with inference_slot(kind="tts", streaming=True, stop=disconnected), _tts_errors(), measure_stage("tts_stream"):
+        if disconnected is not None and disconnected.is_set():
+            return
+        with closing(worker.stream(text=text, speaker=speaker, stop=disconnected)) as chunks:
             first = next(chunks, None)
             if first is None:
+                if disconnected is not None and disconnected.is_set():
+                    return
                 raise ModelFailure("CosyVoice2 did not return audio")
             record_stage("tts_first_audio", started)
             yield first
@@ -132,8 +139,9 @@ def _stream_pcm(text: str, speaker: str):
 class PCMResponse(StreamingResponse):
     media_type = "application/octet-stream"
 
-    def __init__(self, chunks):
+    def __init__(self, chunks, *, disconnected: Event | None = None):
         self.chunks = chunks
+        self.disconnected = disconnected
         super().__init__((), headers={
             "Cache-Control": "no-store", "X-Accel-Buffering": "no",
             "X-Audio-Format": "s16le", "X-Audio-Channels": "1",
@@ -168,6 +176,8 @@ class PCMResponse(StreamingResponse):
 
         async def watch_disconnect():
             await self.listen_for_disconnect(receive)
+            if self.disconnected is not None:
+                self.disconnected.set()
             group.cancel_scope.cancel()
 
         error = None
@@ -199,6 +209,8 @@ class PCMResponse(StreamingResponse):
                 if isinstance(exc, StreamDeliveryError):
                     record_stage("tts_stream_delivery", started, str(exc))
             finally:
+                if self.disconnected is not None:
+                    self.disconnected.set()
                 group.cancel_scope.cancel()
         if error is not None:
             raise error
@@ -227,7 +239,8 @@ def synthesize_stream(request: TTSRequest):
     text, speaker = _validate_request(request)
     if request.speed != 1.0:
         raise HTTPException(status_code=400, detail="流式合成仅支持 1.0 倍语速")
-    return PCMResponse(_stream_pcm(text, speaker))
+    disconnected = Event()
+    return PCMResponse(_stream_pcm(text, speaker, disconnected=disconnected), disconnected=disconnected)
 
 
 @router.get("/speakers")

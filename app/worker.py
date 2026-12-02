@@ -14,6 +14,7 @@ from app.telemetry import record_gpu_snapshot, request_id
 
 logger = logging.getLogger("uvicorn.error.service")
 TTS_OPERATIONS = ("tts", "tts_stream", "warmup")
+STREAM_CANCEL = "cancel_stream"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -32,6 +33,10 @@ class TTSOnCooldown(WorkerUnavailable):
 
 class WorkerTimeout(TimeoutError):
     pass
+
+
+class WorkerRequestTimeout(WorkerTimeout):
+    """The model reached a safe stop and can serve the next request."""
 
 
 class ModelFailure(RuntimeError):
@@ -66,11 +71,30 @@ def _progress_sender(connection, send_lock):
     return report, close
 
 
+def _stream_cancel_checker(connection, identifier):
+    # Token decoding and the acoustic pipeline may both check for cancellation.
+    read_lock = Lock()
+    canceled = False
+
+    def check():
+        nonlocal canceled
+        with read_lock:
+            if not canceled and connection.poll():
+                operation, _, request = connection.recv()
+                if operation != STREAM_CANCEL or request != identifier:
+                    raise RuntimeError("Unexpected stream control message")
+                canceled = True
+            return canceled
+
+    return check
+
+
 def serve_models(connection):
     # Imports stay in the child so the HTTP process does not load GPU models.
     import torch
 
     from app.asr.service import get_asr_service
+    from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded
     from app.tts.service import TTSUnavailable, get_tts_service, tts_status
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -81,6 +105,9 @@ def serve_models(connection):
                 operation, arguments, identifier = connection.recv()
             except EOFError:
                 return
+            if operation == STREAM_CANCEL:
+                # A stop can arrive just after the final audio was generated.
+                continue
             token = request_id.set(identifier)
             progress, close_progress = _progress_sender(connection, send_lock) if operation in TTS_OPERATIONS else (None, None)
             try:
@@ -97,9 +124,15 @@ def serve_models(connection):
                     result["_worker_ms"] = (perf_counter() - started) * 1000
                     result["_timings"] = timings
                 elif operation == "tts_stream":
-                    for chunk in get_tts_service(progress=progress).stream_pcm(**arguments, progress=progress):
-                        with send_lock:
-                            connection.send(("chunk", chunk, tts_status()))
+                    canceled = _stream_cancel_checker(connection, identifier)
+                    if canceled():
+                        raise SynthesisCanceled
+                    with closing(get_tts_service(progress=progress).stream_pcm(
+                        **arguments, progress=progress, canceled=canceled,
+                    )) as chunks:
+                        for chunk in chunks:
+                            with send_lock:
+                                connection.send(("chunk", chunk, tts_status()))
                     result = None
                 elif operation == "warmup":
                     get_tts_service(warm_up=True, progress=progress)
@@ -107,6 +140,10 @@ def serve_models(connection):
                 else:
                     raise ValueError("Unknown worker operation")
                 reply = ("ok", result, tts_status())
+            except SynthesisCanceled:
+                reply = ("canceled", None, tts_status())
+            except SynthesisDeadlineExceeded:
+                reply = ("deadline", None, tts_status())
             except TTSUnavailable:
                 reply = ("unavailable", "TTSUnavailable", tts_status())
             except Exception as exc:
@@ -243,7 +280,7 @@ class InferenceWorker:
         with closing(self._messages(operation, arguments, seconds)) as messages:
             return next(messages)
 
-    def _messages(self, operation: str, arguments: dict, seconds: float):
+    def _messages(self, operation: str, arguments: dict, seconds: float, *, stop: Event | None = None):
         connection = self._connection
         identifier = request_id.get()
         replies = Queue(maxsize=1)
@@ -260,8 +297,15 @@ class InferenceWorker:
 
         def transfer():
             try:
-                connection.send((operation, arguments, identifier))
+                connection.send((operation, model_arguments, identifier))
+                cancel_sent = False
                 while not stopped.is_set():
+                    if stop is not None:
+                        if not cancel_sent and stop.is_set():
+                            connection.send((STREAM_CANCEL, {}, identifier))
+                            cancel_sent = True
+                        if not connection.poll(0.05):
+                            continue
                     reply = connection.recv()
                     if not enqueue(True, reply) or reply[0] not in ("chunk", "progress"):
                         return
@@ -271,6 +315,11 @@ class InferenceWorker:
         # Even a stalled send or a partially received reply is subject to the deadline.
         started = last_at = monotonic()
         deadline = started + seconds
+        model_arguments = arguments
+        if operation == "tts" and arguments.get("include_audio"):
+            # Let an advancing WAV request stop at a token boundary before the
+            # parent must terminate a stalled worker at the hard deadline.
+            model_arguments = {**arguments, "deadline": deadline - min(2, seconds / 10)}
         sample_gpu = operation in TTS_OPERATIONS and self._health.cuda_available
         snapshot_at = deadline - min(2.5, seconds / 2)
         sampled_before_timeout = False
@@ -327,10 +376,10 @@ class InferenceWorker:
         result, = self._execute(operation, arguments)
         return result
 
-    def stream(self, **arguments):
-        return self._execute("tts_stream", arguments)
+    def stream(self, *, stop: Event | None = None, **arguments):
+        return self._execute("tts_stream", arguments, stop=stop if stop is not None else Event())
 
-    def _execute(self, operation: str, arguments: dict):
+    def _execute(self, operation: str, arguments: dict, *, stop: Event | None = None):
         is_tts = operation in TTS_OPERATIONS
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
@@ -347,7 +396,7 @@ class InferenceWorker:
             if is_tts and tts in ("cold", "failed"):
                 self._health = replace(self._health, tts="loading")
             discarded = False
-            with closing(self._messages(operation, arguments, self.execution_seconds)) as replies:
+            with closing(self._messages(operation, arguments, self.execution_seconds, stop=stop)) as replies:
                 while True:
                     try:
                         status, result, tts = next(replies)
@@ -366,12 +415,16 @@ class InferenceWorker:
                         try:
                             yield result
                         except GeneratorExit:
-                            # Finish the in-flight model call, releasing its internal streaming state.
+                            # Keep the slot until the child acknowledges that it has cleaned up.
+                            if stop is not None:
+                                stop.set()
                             discarded = True
             if status == "ok" and is_tts:
                 self._reset_tts_timeouts()
-            if discarded:
+            if discarded or status == "canceled":
                 return
+            if status == "deadline":
+                raise WorkerRequestTimeout("TTS stopped before the execution deadline")
             if status == "unavailable":
                 raise WorkerUnavailable(str(result))
             if status == "error":

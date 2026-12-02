@@ -2,10 +2,10 @@ import logging
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.telemetry import cosyvoice_text_filter
-from app.tts.diagnostics import TokenGenerationError, observe_synthesis
+from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, TokenGenerationError, observe_synthesis
 from app.tts import service as tts
 
 
@@ -178,6 +178,72 @@ class TTSRuntimeTests(TestCase):
         self.assertEqual(generated, [0])
         self.assertTrue(closed.is_set())
         self.assertIs(model.llm.inference, infer)
+
+    def test_wav_deadline_closes_token_generation_before_acoustic_conversion(self):
+        closed = Event()
+        convert = Mock()
+
+        def infer():
+            try:
+                yield 1
+                self.fail("Token generation continued beyond the deadline")
+            finally:
+                closed.set()
+
+        def tokens(*_):
+            for token in model.llm.inference():
+                model.tts_speech_token_dict["wav"].append(token)
+
+        model = SimpleNamespace(
+            lock=Lock(), llm=SimpleNamespace(inference=infer), llm_job=tokens, token2wav=convert,
+            flow=SimpleNamespace(inference=convert), hift=SimpleNamespace(inference=convert),
+            llm_end_dict={"wav": False}, tts_speech_token_dict={"wav": []}, hift_cache_dict={"wav": None},
+        )
+        with (
+            patch("app.tts.diagnostics.monotonic", side_effect=(9, 11)),
+            observe_synthesis(model, None, deadline=10),
+            self.assertRaises(SynthesisDeadlineExceeded),
+        ):
+            thread = Thread(target=model.llm_job, args=("wav",))
+            thread.start()
+            thread.join(1)
+            self.assertTrue(closed.is_set())
+            self.assertEqual(model.tts_speech_token_dict["wav"], [1])
+            model.token2wav(uuid="wav")
+        convert.assert_not_called()
+        self.assertEqual(model.tts_speech_token_dict, {})
+        self.assertEqual(model.hift_cache_dict, {})
+
+    def test_stream_cancel_closes_the_token_generator_without_converting_partial_tokens(self):
+        observed = Event()
+        convert = Mock()
+
+        def infer():
+            try:
+                yield 1
+                self.fail("Token generation continued after cancellation")
+            finally:
+                observed.set()
+
+        def tokens(*_):
+            for token in model.llm.inference():
+                model.tts_speech_token_dict["stream"].append(token)
+                canceled.set()
+
+        canceled = Event()
+        model = SimpleNamespace(
+            lock=Lock(), llm=SimpleNamespace(inference=infer), llm_job=tokens, token2wav=convert,
+            flow=SimpleNamespace(inference=convert), hift=SimpleNamespace(inference=convert),
+            llm_end_dict={"stream": False}, tts_speech_token_dict={"stream": []}, hift_cache_dict={"stream": None},
+        )
+        with observe_synthesis(model, None, canceled=canceled.is_set), self.assertRaises(SynthesisCanceled):
+            thread = Thread(target=model.llm_job, args=("stream",))
+            thread.start()
+            thread.join(1)
+            self.assertTrue(observed.is_set())
+            model.token2wav(uuid="stream")
+        convert.assert_not_called()
+        self.assertEqual(model.tts_speech_token_dict, {})
 
     def test_preload_finishes_warmup_before_marking_ready(self):
         with (
