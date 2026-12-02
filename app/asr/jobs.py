@@ -4,8 +4,10 @@ import logging
 import math
 import os
 from collections import deque
+from contextlib import contextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
+from functools import partial
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
@@ -76,6 +78,7 @@ class ASRJobs:
         self._active: Job | None = None
         self._finished = deque()
         self._pending = 0
+        self._reservations: set[str] = set()
 
     def start(self):
         with self._ready:
@@ -95,17 +98,35 @@ class ASRJobs:
             self._finished.popleft()
             del self._jobs[identifier]
 
-    def submit(self, directory: TemporaryDirectory, run: Callable[[Job], dict]) -> str:
+    @contextmanager
+    def reserve(self):
+        """Hold one job slot while the caller stages the upload outside the queue lock."""
         with self._ready:
-            if not self._started or self._pending >= self.max_pending:
+            if not self._started or self._pending + len(self._reservations) >= self.max_pending:
                 raise HTTPException(503, "转写任务队列不可用或已满", headers={"Retry-After": "1"})
             identifier = uuid4().hex
+            self._reservations.add(identifier)
+        try:
+            yield partial(self._enqueue, identifier)
+        finally:
+            with self._ready:
+                self._reservations.discard(identifier)
+
+    def _enqueue(self, identifier: str, directory: TemporaryDirectory, run: Callable[[Job], dict]) -> str:
+        with self._ready:
+            if identifier not in self._reservations:
+                raise HTTPException(503, "转写任务名额已失效", headers={"Retry-After": "1"})
             job = Job(identifier, directory, run, copy_context(), monotonic() + self.wait_seconds)
+            self._reservations.remove(identifier)
             self._jobs[identifier] = job
             self._queued.append(job)
             self._pending += 1
             self._ready.notify_all()
             return identifier
+
+    def submit(self, directory: TemporaryDirectory, run: Callable[[Job], dict]) -> str:
+        with self.reserve() as enqueue:
+            return enqueue(directory, run)
 
     def _finish(self, job, status, *, result=None, error=None):
         job.status, job.result, job.error = status, result, error
@@ -120,7 +141,6 @@ class ASRJobs:
             return False
         if job.status == "queued":
             self._queued.remove(job)
-            self._cleanup(job)
         self._finish(job, status, error=error)
         return True
 
@@ -129,8 +149,11 @@ class ASRJobs:
         return self._stop(job, "failed", error={"status_code": exc.status_code, "detail": exc.detail})
 
     def _expire(self):
-        with self._ready:
-            while self._started:
+        while True:
+            cleanup = []
+            with self._ready:
+                if not self._started:
+                    return
                 candidates = list(self._queued)
                 if self._active is not None and self._active.status == "running":
                     candidates.append(self._active)
@@ -139,13 +162,18 @@ class ASRJobs:
                 next_deadline = None
                 for job in candidates:
                     if job.deadline <= now:
-                        self._expire_job(job)
+                        was_queued = job.status == "queued"
+                        if self._expire_job(job) and was_queued:
+                            cleanup.append(job)
                     elif next_deadline is None or job.deadline < next_deadline:
                         next_deadline = job.deadline
                 if self._finished:
                     result_expiry = self._finished[0][0] + self.result_ttl
                     next_deadline = result_expiry if next_deadline is None else min(next_deadline, result_expiry)
-                self._ready.wait(None if next_deadline is None else max(0, next_deadline - monotonic()))
+                if not cleanup:
+                    self._ready.wait(None if next_deadline is None else max(0, next_deadline - monotonic()))
+            for job in cleanup:
+                self._cleanup(job)
 
     def _work(self):
         while True:
@@ -203,25 +231,31 @@ class ASRJobs:
             job = self._get(identifier)
             if job.status == "canceled":
                 return self._snapshot(job)
+            was_queued = job.status == "queued"
             if job.status not in ("queued", "running") or not self._stop(job, "canceled"):
                 raise HTTPException(409, "任务已开始推理或已结束，无法取消")
-            return self._snapshot(job)
+            snapshot = self._snapshot(job)
+        if was_queued:
+            self._cleanup(job)
+        return snapshot
 
     def close(self):
         with self._ready:
             self._started = False
+            self._reservations.clear()
             if self._active is not None:
                 self._active.stop_waiting()
             self._ready.notify_all()
         for thread in self._threads:
             thread.join()
         with self._ready:
-            for job in self._queued:
-                self._cleanup(job)
+            queued = list(self._queued)
             self._queued.clear()
             self._jobs.clear()
             self._finished.clear()
             self._pending = 0
+        for job in queued:
+            self._cleanup(job)
 
 
 asr_jobs = ASRJobs(

@@ -3,7 +3,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from subprocess import TimeoutExpired
-from tempfile import TemporaryDirectory
+from tempfile import SpooledTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 
 import anyio
+import numpy as np
 import torch
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.testclient import TestClient
@@ -38,6 +39,239 @@ def fake_ffmpeg(pcm=b"\x01\x00"):
 
 
 class ASRTests(TestCase):
+    def test_pcm_wav_reader_preserves_samples_and_enforces_limits(self):
+        pcm = np.array([-32768, -1, 0, 1, 32767], dtype="<i2")
+
+        def wav_bytes(data, rate=16000):
+            stream = io.BytesIO()
+            with wave.open(stream, "wb") as wav:
+                wav.setparams((1, 2, rate, 0, "NONE", ""))
+                wav.writeframes(data)
+            return stream.getvalue()
+
+        canonical = wav_bytes(pcm.tobytes())
+        metadata = b"JUNK" + (3).to_bytes(4, "little") + b"abc\0"
+        padded = (canonical[:4] + (len(canonical) + len(metadata) - 8).to_bytes(4, "little")
+                  + canonical[8:36] + metadata + canonical[36:])
+        with TemporaryDirectory() as directory, patch.object(asr_routes, "_ffmpeg_pcm") as fallback:
+            path = Path(directory) / "sample.wav"
+            def decode(data):
+                path.write_bytes(data)
+                return asr_routes._decode(path, "wav", check_waiting=lambda: None)
+
+            for data in (canonical, padded):
+                samples = decode(data)
+                self.assertEqual(samples.dtype, np.float32)
+                np.testing.assert_array_equal(samples, pcm.astype(np.float32) / 32768)
+            with patch.object(asr_routes, "MAX_AUDIO_SECONDS", 1):
+                self.assertEqual(decode(wav_bytes(bytes(32000))).size, 16000)
+                for data, status in ((canonical[:-2], 400), (wav_bytes(b""), 400), (wav_bytes(bytes(32002)), 413)):
+                    with self.assertRaises(HTTPException) as caught:
+                        decode(data)
+                    self.assertEqual(caught.exception.status_code, status)
+
+            path.write_bytes(wav_bytes(bytes(512 * 1024)))
+            cancel = Mock(side_effect=[None, None, None, HTTPException(499, "disconnected")])
+            with self.assertRaises(HTTPException) as stopped:
+                asr_routes._decode(path, "wav", check_waiting=cancel)
+            self.assertEqual(stopped.exception.status_code, 499)
+            path.write_bytes(pcm.tobytes())
+            raw = asr_routes._decode(path, "s16le", check_waiting=lambda: None)
+            np.testing.assert_array_equal(raw, pcm.astype(np.float32) / 32768)
+            fallback.assert_not_called()
+            fallback.return_value = pcm.tobytes()
+            for data in (wav_bytes(pcm.tobytes(), rate=8000), canonical[:4] + b"\xff" * 4 + canonical[8:]):
+                decode(data)
+            self.assertEqual(fallback.call_count, 2)
+
+    def test_disconnect_stops_staging_upload_between_reads(self):
+        stop = Event()
+        stream = Mock()
+        def read_chunk(size):
+            stop.set()
+            return bytes(size)
+        stream.read.side_effect = read_chunk
+        upload = UploadFile(stream, filename="sample.mp3")
+        with patch.object(asr_routes, "_check_asr"), patch.object(asr_routes, "_ffmpeg_pcm") as decode:
+            with self.assertRaises(HTTPException) as caught:
+                asr_routes._recognize_upload(upload, None, stop=stop)
+        self.assertEqual(caught.exception.status_code, 499)
+        stream.read.assert_called_once()
+        decode.assert_not_called()
+
+    def test_sync_pcm_upload_reads_the_spool_without_staging_or_forcing_rollover(self):
+        samples = np.array([-32768, 0, 32767], dtype="<i2")
+        for threshold in (1, 1000):
+            with self.subTest(threshold=threshold), SpooledTemporaryFile(max_size=threshold) as stream:
+                stream.write(samples.tobytes())
+                stream.seek(0)
+                upload = UploadFile(stream, filename="sample.pcm")
+                with (patch.object(asr_routes, "_check_asr"), patch.object(asr_routes, "_recognize") as infer,
+                      patch.object(asr_routes, "TemporaryDirectory", side_effect=AssertionError("staged upload"))):
+                    asr_routes._recognize_upload(upload, None, stop=Event())
+                    np.testing.assert_array_equal(infer.call_args.args[0], samples.astype(np.float32) / 32768)
+                    self.assertEqual(stream._rolled, threshold == 1)
+                    with patch.object(asr_routes, "MAX_AUDIO_BYTES", 4), self.assertRaises(HTTPException) as caught:
+                        asr_routes._recognize_upload(upload, None, stop=Event())
+                    self.assertEqual(caught.exception.status_code, 413)
+
+    def test_queued_audio_cleanup_allows_concurrent_status_and_admission(self):
+        for action in ("cancel", "expire"):
+            with self.subTest(action=action):
+                jobs = ASRJobs(2, 3, 60, wait_seconds=0.5 if action == "expire" else 10)
+                running, finish, cleaning, release, cleaned = (Event() for _ in range(5))
+                def hold(job):
+                    job.begin_inference()
+                    running.set()
+                    finish.wait(8)
+                    return {}
+
+                audio = TemporaryDirectory()
+                original_cleanup = audio.cleanup
+                def slow_cleanup():
+                    cleaning.set()
+                    release.wait(5)
+                    original_cleanup()
+                    cleaned.set()
+
+                jobs.start()
+                try:
+                    active = jobs.submit(TemporaryDirectory(), hold)
+                    self.assertTrue(running.wait(2))
+                    with ThreadPoolExecutor(2) as pool, patch.object(audio, "cleanup", side_effect=slow_cleanup) as cleanup:
+                        queued = jobs.submit(audio, hold)
+                        future = pool.submit(jobs.cancel, queued) if action == "cancel" else None
+                        try:
+                            self.assertTrue(cleaning.wait(3))
+                            def probe():
+                                with jobs.reserve():
+                                    return jobs.get(active), jobs.get(queued)
+                            first, second = pool.submit(probe).result(timeout=1)
+                            self.assertEqual(first["status"], "running")
+                            self.assertTrue(Path(audio.name).exists())
+                            if action == "cancel":
+                                self.assertEqual(second["status"], "canceled")
+                            else:
+                                self.assertEqual(second["status"], "failed")
+                                self.assertEqual(second["error"]["status_code"], 408)
+                        finally:
+                            release.set()
+                        if future is not None:
+                            self.assertEqual(future.result(timeout=2)["status"], "canceled")
+                        self.assertTrue(cleaned.wait(2))
+                        self.assertFalse(Path(audio.name).exists())
+                        cleanup.assert_called_once()
+                finally:
+                    finish.set()
+                    release.set()
+                    jobs.close()
+                    audio.cleanup()
+
+    def test_full_upload_reservation_skips_copy_and_failed_upload_returns_capacity(self):
+        jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=60)
+        writing, finish = Event(), Event()
+        paths = []
+        def fail_copy(_file, path, *, check_waiting):
+            paths.append(path)
+            path.write_bytes(b"partial")
+            writing.set()
+            self.assertTrue(finish.wait(3))
+            raise OSError("copy interrupted")
+
+        def upload():
+            return UploadFile(io.BytesIO(b"x" * (1024 * 1024)), filename="sample.wav")
+
+        jobs.start()
+        self.addCleanup(jobs.close)
+        with (patch.object(asr_routes, "asr_jobs", jobs), patch.object(asr_routes, "_check_asr"),
+              patch.object(asr_routes, "_run_job", return_value={"text": "完成"})):
+            with (ThreadPoolExecutor(1) as executor, patch.object(asr_routes, "_save_upload", side_effect=fail_copy),
+                  patch.object(asr_routes, "_preprocess_slot", wraps=asr_routes._preprocess_slot) as slot,
+                  patch.object(asr_routes, "TemporaryDirectory", wraps=TemporaryDirectory) as directory):
+                first = executor.submit(asr_routes._submit_job, Mock(), upload(), None, stop=Event())
+                try:
+                    self.assertTrue(writing.wait(2))
+                    rejected = upload()
+                    with self.assertRaises(HTTPException) as busy:
+                        asr_routes._submit_job(Mock(), rejected, None, stop=Event())
+                    self.assertEqual(busy.exception.status_code, 503)
+                    self.assertEqual(busy.exception.headers, {"Retry-After": "1"})
+                    self.assertEqual(rejected.file.tell(), 0)
+                    self.assertEqual(slot.call_count, 1)
+                    self.assertEqual(directory.call_count, 1)
+                finally:
+                    finish.set()
+                with self.assertRaises(OSError):
+                    first.result(2)
+            self.assertFalse(paths[0].parent.exists())
+            self.assertEqual(asr_routes._submit_job(Mock(), upload(), None, stop=Event()).status_code, 202)
+
+    def test_async_upload_disconnect_before_enqueue_discards_staged_audio(self):
+        staged = Event()
+        paths = []
+        def stage(_file, path, *, check_waiting):
+            path.write_bytes(b"sample")
+            paths.append(path)
+            staged.set()
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                try:
+                    check_waiting()
+                except HTTPException:
+                    return
+                sleep(0.001)
+            self.fail("Disconnect did not reach the staging worker")
+
+        async def receive():
+            while not staged.is_set():
+                await anyio.sleep(0.001)
+            return {"type": "http.disconnect"}
+
+        async def exchange():
+            with anyio.fail_after(3), self.assertRaises(HTTPException) as caught:
+                await asr_routes.submit_job(Request({"type": "http"}, receive),
+                                            UploadFile(io.BytesIO(), filename="audio.wav"))
+            self.assertEqual(caught.exception.status_code, 499)
+
+        jobs = ASRJobs(1, 1, 60)
+        jobs.start()
+        self.addCleanup(jobs.close)
+        with (patch.object(asr_routes, "asr_jobs", jobs), patch.object(asr_routes, "_check_asr"),
+              patch.object(asr_routes, "_save_upload", stage), patch.object(jobs, "_enqueue") as enqueue):
+            anyio.run(exchange)
+            enqueue.assert_not_called()
+            self.assertFalse(paths[0].parent.exists())
+            with jobs.reserve():
+                pass
+
+    def test_stale_reservation_cannot_enqueue_after_restart(self):
+        jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=60)
+        jobs.start()
+        self.addCleanup(jobs.close)
+        with jobs.reserve() as enqueue:
+            jobs.close()
+            jobs.start()
+            with self.assertRaises(HTTPException) as stopped:
+                enqueue(Mock(), Mock())
+            self.assertEqual(stopped.exception.status_code, 503)
+            self.assertIsInstance(jobs.submit(TemporaryDirectory(), lambda job: {}), str)
+
+    def test_medium_queue_class_uses_decoded_duration_and_excludes_diarization(self):
+        model = Mock()
+        model.call.return_value = {"text": "语音", "sentences": []}
+        rate = asr_routes.SAMPLE_RATE
+        with patch.object(asr_routes, "worker", model), patch.object(asr_routes, "inference_slot") as slot:
+            for samples, diarization, short, medium in (
+                (10 * rate, False, True, False), (10 * rate + 1, False, False, True),
+                (30 * rate, False, False, True), (30 * rate + 1, False, False, False),
+                (18 * rate, True, False, False),
+            ):
+                with self.subTest(samples=samples, diarization=diarization):
+                    model.health.return_value = WorkerHealth(state="ready", diarization=diarization)
+                    asr_routes._recognize(np.zeros(samples, dtype=np.float32), None)
+                    self.assertEqual(slot.call_args.kwargs["short_asr"], short)
+                    self.assertEqual(slot.call_args.kwargs["medium_asr"], medium)
+
     def test_completed_job_expires_without_polling_or_new_work(self):
         jobs = ASRJobs(max_pending=1, max_results=1, result_ttl=0.2)
         ran = Event()
@@ -324,8 +558,8 @@ class ASRTests(TestCase):
                 snapshot = jobs.get(identifier)
                 if snapshot["status"] == "failed":
                     self.assertEqual(snapshot["error"]["status_code"], 408)
-                    self.assertFalse(Path(audio.name).exists())
-                    break
+                    if not Path(audio.name).exists():
+                        break
                 sleep(0.01)
             else:
                 self.fail("The queued job survived its submission deadline")
@@ -416,7 +650,7 @@ class ASRTests(TestCase):
 
 
 class TTSTests(TestCase):
-    def test_disconnected_segmented_wav_skips_the_remaining_audio(self):
+    def test_disconnect_cancels_active_json_and_segmented_wav_synthesis(self):
         first_started = Event()
         model = Mock(execution_seconds=120)
         model.tts_retry_after.return_value = 0
@@ -425,7 +659,8 @@ class TTSTests(TestCase):
         def synthesize(operation, **arguments):
             if operation == "tts_prepare":
                 return ["第一段。", "第二段。"]
-            self.assertEqual(arguments["text"], "第一段。")
+            if arguments["include_audio"]:
+                self.assertEqual(arguments["text"], "第一段。")
             first_started.set()
             self.assertTrue(arguments["stop"].wait(2))
             raise WorkerRequestCanceled
@@ -435,9 +670,9 @@ class TTSTests(TestCase):
                 await anyio.sleep(0.01)
             return {"type": "http.disconnect"}
 
-        async def exchange():
+        async def exchange(route):
             with anyio.fail_after(3):
-                return await tts_routes.synthesize_audio(
+                return await route(
                     tts_routes.TTSRequest(text="长文本" * 20), Request({"type": "http"}, receive),
                 )
 
@@ -445,11 +680,14 @@ class TTSTests(TestCase):
         with (
             patch.multiple(tts_routes, COSYVOICE_AVAILABLE=True, TTS_WAV_SEGMENTED=True, worker=model),
             patch.object(tts_routes, "speaker_references", return_value={"demo": reference}),
-            self.assertRaises(HTTPException) as canceled,
         ):
-            anyio.run(exchange)
-        self.assertEqual(canceled.exception.status_code, 499)
-        self.assertEqual(model.call.call_count, 2)
+            for route, calls in ((tts_routes.synthesize_audio, 2), (tts_routes.synthesize_speech, 1)):
+                first_started.clear()
+                model.call.reset_mock()
+                with self.subTest(route=route.__name__), self.assertRaises(HTTPException) as canceled:
+                    anyio.run(exchange, route)
+                self.assertEqual(canceled.exception.status_code, 499)
+                self.assertEqual(model.call.call_count, calls)
         with inference_slot():
             pass
 

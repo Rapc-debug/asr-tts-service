@@ -7,10 +7,108 @@ from unittest.mock import Mock, patch
 from app.telemetry import cosyvoice_text_filter
 from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, TokenGenerationError, observe_synthesis
 from app.tts import service as tts
-from app.tts.text import spoken_text
+from app.tts.text import spoken_fragments, spoken_text
 
 
 class TTSRuntimeTests(TestCase):
+    def test_resident_cuda_projections_match_autocast_for_prompt_and_cached_tokens(self):
+        import torch
+        if not torch.cuda.is_available() or not tts.COSYVOICE_AVAILABLE:
+            self.skipTest("requires the CUDA CosyVoice2 runtime")
+        from cosyvoice.llm.llm import Qwen2Encoder
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
+        encoder = Qwen2Encoder.__new__(Qwen2Encoder)
+        torch.nn.Module.__init__(encoder)
+        encoder.model = Qwen2ForCausalLM(Qwen2Config(vocab_size=80, hidden_size=32, intermediate_size=64,
+                                                     num_hidden_layers=2, num_attention_heads=4,
+                                                     num_key_value_heads=2)).cuda().eval()
+        model = SimpleNamespace(fp16=False, device=torch.device("cuda"), llm=SimpleNamespace(llm=encoder))
+        weights = encoder.model.model.layers[0].self_attn.q_proj
+        tts._store_cuda_projections(model)
+        self.assertEqual(weights.weight.dtype, torch.float32)
+
+        prompt = torch.tensor([[1, 2, 3, 4]], device="cuda")
+        def logits():
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+                first = encoder.model(input_ids=prompt, use_cache=True)
+                next_token = encoder.model(input_ids=prompt[:, :1], past_key_values=first.past_key_values)
+                return first.logits, next_token.logits
+
+        before = logits()
+        model.fp16 = True
+        tts._store_cuda_projections(model)
+        self.assertEqual(weights.weight.dtype, torch.float16)
+        self.assertEqual(encoder.model.model.embed_tokens.weight.dtype, torch.float32)
+        self.assertEqual(encoder.model.model.layers[0].input_layernorm.weight.dtype, torch.float32)
+        self.assertEqual(encoder.model.lm_head.weight.dtype, torch.float32)
+        for reference, compact in zip(before, logits()):
+            torch.testing.assert_close(reference, compact, atol=0, rtol=0)
+
+    def test_static_attention_mask_reuses_only_geometry_and_repairs_empty_rows(self):
+        import torch
+        from app.tts.attention import static_chunk_masks
+
+        fallback = Mock()
+        geometry = Mock(side_effect=lambda n, size, left, device:
+                        (torch.arange(n)[None, :] // size <= torch.arange(n)[:, None] // size).to(device))
+        build = static_chunk_masks(fallback, geometry)
+        xs = torch.zeros(2, 4, 1)
+        mask = torch.tensor([[[1, 1, 0, 0]], [[0, 0, 1, 0]]], dtype=torch.bool)
+        for padding in (mask, ~mask):
+            expected = padding & torch.tensor([[1, 1, 0, 0], [1, 1, 0, 0], [1, 1, 1, 1], [1, 1, 1, 1]], dtype=torch.bool)
+            expected[expected.sum(-1) == 0] = True
+            self.assertTrue(torch.equal(build(xs, padding, False, False, 0, 2, -1), expected))
+        geometry.assert_called_once()
+        empty = torch.zeros_like(mask)
+        self.assertTrue(build(xs, empty, False, False, 0, 0, -1).all())
+        self.assertIs(build(xs, mask, True, False, 2, 2, 1), fallback.return_value)
+        fallback.assert_called_once()
+
+    def test_fast_duplex_changes_only_incremental_text_and_restores_hop_after_close(self):
+        from contextlib import nullcontext
+        import torch
+
+        service = object.__new__(tts.TTSService)
+        runtime = SimpleNamespace(token_hop_len=25)
+        def generate(*args, **kwargs):
+            runtime.token_hop_len = 50
+            yield {"tts_speech": torch.zeros(1, 10)}
+        service.model = SimpleNamespace(model=runtime, sample_rate=24000, inference_zero_shot=generate)
+        for enabled, incremental, steps, expected in (
+            (False, True, 10, 10), (True, False, 10, 10), (True, True, 10, 8), (True, True, 6, 6),
+        ):
+            with (self.subTest(enabled=enabled, incremental=incremental, steps=steps),
+                  patch.multiple(tts, TTS_DUPLEX_LOW_LATENCY=enabled, TTS_STREAM_FLOW_STEPS=steps),
+                  patch.object(tts, "_synthesis_scope", return_value=nullcontext()) as scope):
+                text = (piece for piece in ("你", "好")) if incremental else "你好"
+                chunks = service.stream_pcm(text, "demo")
+                next(chunks)
+                chunks.close()
+                self.assertEqual(scope.call_args.kwargs["stream_flow_steps"], expected)
+                self.assertEqual(scope.call_args.kwargs["duplex_decoder"], enabled and incremental)
+                self.assertEqual(runtime.token_hop_len, 25)
+
+    def test_speech_decoder_matches_qwen_hidden_states_during_prefill_and_cached_decode(self):
+        import torch
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from app.tts.diagnostics import _speech_decoder_step
+
+        model = Qwen2ForCausalLM(Qwen2Config(vocab_size=80, hidden_size=32, intermediate_size=64,
+                                             num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)).eval()
+        step = _speech_decoder_step(model.get_decoder())
+        reference_cache = candidate_cache = None
+        with torch.inference_mode():
+            for length, total in ((4, 4), (1, 5), (2, 7)):
+                xs = torch.randn(1, length, 32)
+                masks = torch.ones(1, total, total, dtype=torch.bool).tril()
+                expected = model(inputs_embeds=xs, attention_mask=masks[:, -1, :], past_key_values=reference_cache,
+                                 output_hidden_states=True, use_cache=True, return_dict=True)
+                actual, candidate_cache = step(xs, masks, candidate_cache)
+                torch.testing.assert_close(actual, expected.hidden_states[-1], atol=0, rtol=0)
+                reference_cache = expected.past_key_values
+                self.assertEqual(candidate_cache.get_seq_length(), reference_cache.get_seq_length())
+
     def test_explicit_codes_read_each_character_without_changing_adjacent_quantities(self):
         for original, expected in (
             ("验证码290617,5分钟内有效。", "验证码二九零六一七,5分钟内有效。"),
@@ -25,6 +123,28 @@ class TTSRuntimeTests(TestCase):
         ):
             with self.subTest(original=original):
                 self.assertEqual(spoken_text(original), expected)
+                self.check_fragment_splits(original, expected.replace(" 横杠 ", "，横杠，"))
+
+    def check_fragment_splits(self, text, expected):
+        self.assertEqual("".join(spoken_fragments(iter(text))), expected)
+        for cut in range(1, len(text)):
+            self.assertEqual("".join(spoken_fragments((text[:cut], text[cut:]))), expected, cut)
+
+    def test_incremental_plain_text_and_completed_identifiers_do_not_wait_for_end(self):
+        source = iter(("今天好。验", "证", "码0012", "。欢迎", "回来"))
+        spoken = spoken_fragments(source)
+        self.assertEqual(next(spoken), "今天好。")
+        self.assertEqual(next(spoken), "验证码零零一二。欢迎")
+        self.assertEqual(next(source), "回来")
+        source = iter(("验证码001234，", "稍后失效。"))
+        self.assertEqual(next(spoken_fragments(source)), "验证码零零一二三四，")
+        self.assertEqual(next(source), "稍后失效。")
+        self.check_fragment_splits("验证码0012。编号为AX-007", "验证码零零一二。编号为A X，横杠，零零七")
+
+    def test_incremental_controls_remain_intact_across_fragments(self):
+        self.assertEqual(list(spoken_fragments(("前<", "|验", "证码123", "|>后"))),
+                         ["前", "<|验证码123|>", "后"])
+        self.assertEqual(list(spoken_fragments(("<|", "未结束"))), ["<|未结束"])
 
     def test_quantities_and_inline_synthesis_controls_keep_the_original_text(self):
         for text in (
@@ -41,6 +161,8 @@ class TTSRuntimeTests(TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(spoken_text(text), text)
+                if "<|" not in text and len(text) < 100:
+                    self.check_fragment_splits(text, text)
 
     def test_all_synthesis_paths_use_spoken_text_and_keep_request_metadata(self):
         import torch
@@ -66,6 +188,9 @@ class TTSRuntimeTests(TestCase):
         with patch.object(tts, "TTS_STREAM_FLOW_STEPS", 10):
             self.assertTrue(list(service.stream_pcm(original, "demo")))
         self.assertEqual(module.inference_zero_shot.call_args.args[0], normalized)
+        with patch.object(tts, "_synthesis_scope"):
+            self.assertTrue(list(service.stream_pcm(iter(original), "demo")))
+        self.assertEqual("".join(module.inference_zero_shot.call_args.args[0]), normalized)
         service.synthesize(original, include_audio=False, prepared=True)
         self.assertEqual(module.inference_zero_shot.call_args.args[0], original)
         self.assertFalse(module.inference_zero_shot.call_args.kwargs["text_frontend"])
@@ -243,6 +368,34 @@ class TTSRuntimeTests(TestCase):
         self.assertEqual(model.llm_end_dict, {})
         self.assertEqual(model.hift_cache_dict, {})
         self.assertEqual(model.tts_speech_token_dict, {})
+
+    def test_acoustic_error_wakes_duplex_token_thread_waiting_for_another_frame(self):
+        from collections import deque
+        from time import monotonic
+        from app.worker import _text_fragments
+
+        waiting, closed, interrupted = Event(), Event(), Event()
+        def tokens(session):
+            def poll():
+                waiting.set()
+                return False
+            try:
+                list(_text_fragments("您好", deque(), poll, monotonic() + 2, closed))
+            except SynthesisCanceled:
+                interrupted.set()
+                raise
+
+        model = SimpleNamespace(llm_job=tokens, token2wav=Mock(side_effect=ValueError("flow failed")),
+                                lock=Lock(), flow=SimpleNamespace(inference=Mock()), hift=SimpleNamespace(inference=Mock()),
+                                llm_end_dict={}, tts_speech_token_dict={}, hift_cache_dict={})
+        with self.assertRaisesRegex(ValueError, "flow failed"), observe_synthesis(model, None, input_closed=closed):
+            thread = Thread(target=model.llm_job, args=("session",))
+            thread.start()
+            self.assertTrue(waiting.wait(1))
+            model.token2wav(uuid="session")
+        self.assertTrue(interrupted.is_set())
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(model.llm_end_dict, {})
 
     def test_scope_exit_stops_token_iteration_and_closes_the_model_generator(self):
         generated, closed = [], Event()

@@ -5,7 +5,7 @@ from unittest import TestCase
 
 from fastapi import HTTPException
 
-from app.inference import InferenceQueue
+from app.inference import InferenceQueue, Waiter
 
 
 class InferenceQueueTests(TestCase):
@@ -181,6 +181,32 @@ class InferenceQueueTests(TestCase):
                 future.result(timeout=3)
         self.assertEqual(order, ["asr", "stream", "wav"])
 
+    def test_interactive_grace_uses_the_idle_slot_when_all_waiting_positions_are_taken(self):
+        queue = InferenceQueue(max_waiters=3, wait_seconds=3, interactive_grace=1)
+        order = []
+
+        def execute(label, **kwargs):
+            with queue.slot(**kwargs):
+                order.append(label)
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            arrivals = (("wav", "tts", False), ("stream", "tts", True), ("medium", "asr", False))
+            pending = []
+            for index, (label, kind, streaming) in enumerate(arrivals, 1):
+                pending.append(workers.submit(execute, label, kind=kind, streaming=streaming))
+                self._wait_until_queued(queue, index)
+
+            with queue.slot(kind="asr", short_asr=True):
+                self.assertFalse(order)
+                self.assertEqual(len(queue._waiting), 3)
+                order.append("short")
+                with self.assertRaises(HTTPException) as busy:
+                    execute("overflow", kind="asr", short_asr=True)
+                self.assertEqual(busy.exception.status_code, 503)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, ["short", "stream", "medium", "wav"])
+
     def test_interactive_stream_bypasses_waiting_wav_once(self):
         queue = InferenceQueue(max_waiters=3, wait_seconds=3, interactive_grace=0.12)
         order = []
@@ -199,23 +225,95 @@ class InferenceQueueTests(TestCase):
                 future.result(timeout=3)
         self.assertEqual(order, ["stream1", "wav", "stream2"])
 
-    def test_full_tts_wait_budget_does_not_extend_streaming_wait(self):
-        queue = InferenceQueue(max_waiters=2, wait_seconds=0.05, full_tts_wait_seconds=2)
+    def test_interactive_stream_rotates_with_multiple_waiting_wavs(self):
+        queue = InferenceQueue(max_waiters=4, wait_seconds=3, interactive_grace=0.5)
+        order = []
 
-        def execute(streaming):
+        def execute(label, streaming=False):
             with queue.slot(kind="tts", streaming=streaming):
-                return "admitted"
+                order.append(label)
 
-        with ThreadPoolExecutor(max_workers=2) as workers:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            with queue.slot(kind="asr"):
+                arrivals = (("stream-1", True), ("stream-2", True), ("wav-1", False), ("wav-2", False))
+                pending = []
+                for count, request in enumerate(arrivals, 1):
+                    pending.append(workers.submit(execute, *request))
+                    self._wait_until_queued(queue, count)
+            for future in pending:
+                future.result(timeout=3)
+        self.assertEqual(order, ["stream-1", "wav-1", "stream-2", "wav-2"])
+
+    def test_full_tts_wait_budget_does_not_extend_streaming_wait(self):
+        for settings in ({"full_tts_wait_seconds": 2}, {"interactive_grace": 0.12}):
+            with self.subTest(settings=settings):
+                queue = InferenceQueue(max_waiters=2, wait_seconds=0.05, **settings)
+
+                def execute(streaming):
+                    with queue.slot(kind="tts", streaming=streaming):
+                        return "admitted"
+
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    with queue.slot():
+                        wav = workers.submit(execute, False)
+                        self._wait_until_queued(queue, 1)
+                        stream = workers.submit(execute, True)
+                        with self.assertRaises(HTTPException) as busy:
+                            stream.result(timeout=1)
+                        self.assertEqual(busy.exception.status_code, 503)
+                        self.assertFalse(wav.done())
+                    self.assertEqual(wav.result(timeout=1), "admitted")
+
+    def test_explicit_full_tts_wait_overrides_interactive_default(self):
+        queue = InferenceQueue(max_waiters=2, wait_seconds=2, interactive_grace=0.12,
+                               full_tts_wait_seconds=0)
+        with queue.slot(), self.assertRaises(HTTPException) as busy:
+            with queue.slot(kind="tts"):
+                self.fail("Explicit zero should disable the full TTS queue")
+        self.assertEqual(busy.exception.status_code, 503)
+
+    def test_medium_asr_uses_only_the_remaining_burst_turn(self):
+        queue = InferenceQueue(4, 3, interactive_grace=0.12)
+        order = []
+        def run(label, kind, **options):
+            with queue.slot(kind=kind, **options):
+                order.append(label)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            with queue.slot(kind="asr"):
+                futures = []
+                for label, kind, options in (("stream", "tts", {"streaming": True}), ("short", "asr", {"short_asr": True}),
+                                             ("mid1", "asr", {"medium_asr": True}), ("mid2", "asr", {"medium_asr": True})):
+                    futures.append(pool.submit(run, label, kind, **options))
+                    self._wait_until_queued(queue, len(futures))
+            for future in futures:
+                future.result(2)
+        self.assertEqual(order, ["short", "mid1", "stream", "mid2"])
+
+    def test_medium_wait_budget_leaves_other_requests_and_disabled_queue_unchanged(self):
+        queue = InferenceQueue(2, 0.05, medium_asr_wait_seconds=2)
+        def acquire(**options):
+            with queue.slot(kind="asr", **options):
+                return True
+        with ThreadPoolExecutor(max_workers=2) as pool:
             with queue.slot():
-                wav = workers.submit(execute, False)
+                medium = pool.submit(acquire, medium_asr=True)
                 self._wait_until_queued(queue, 1)
-                stream = workers.submit(execute, True)
-                with self.assertRaises(HTTPException) as busy:
-                    stream.result(timeout=1)
-                self.assertEqual(busy.exception.status_code, 503)
-                self.assertFalse(wav.done())
-            self.assertEqual(wav.result(timeout=1), "admitted")
+                with self.assertRaises(HTTPException):
+                    pool.submit(acquire, short_asr=True).result(1)
+            self.assertTrue(medium.result(1))
+        disabled = InferenceQueue(2, 0, medium_asr_wait_seconds=12)
+        with disabled.slot(), self.assertRaises(HTTPException), disabled.slot(kind="asr", medium_asr=True):
+            self.fail("Medium ASR bypassed disabled waiting")
+
+    def test_medium_turn_protects_a_stream_near_deadline_behind_a_wav(self):
+        queue = InferenceQueue(3, 8, interactive_grace=0.12)
+        now = monotonic()
+        wav = Waiter("tts", False, now + 36, False, False)
+        stream = Waiter("tts", False, now + 0.8, False, True)
+        medium = Waiter("asr", False, now + 12, False, False, medium_asr=True)
+        queue._waiting.extend((wav, stream, medium))
+        queue._activate("asr", False, True, False)
+        self.assertIs(queue._next_waiter(now), stream)
 
     def test_wave_checkpoint_preserves_its_admission_and_lets_waiting_asr_run(self):
         queue = InferenceQueue(max_waiters=1, wait_seconds=2)

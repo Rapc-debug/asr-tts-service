@@ -94,6 +94,8 @@ curl -X POST http://localhost:8081/api/v1/tts/synthesize/audio \
 
 **支持格式**: WAV、MP3、PCM、M4A、FLAC、OGG、AAC、WebM。裸 PCM 按 16 kHz、单声道、有符号 16 位小端解析。上传默认最多 25 MiB，音频默认最长 300 秒。分句时间戳以毫秒计。
 
+同步上传符合上述 PCM 规格的裸音频或常规 WAV 时，服务直接读取上传缓冲区。需要 FFmpeg 转换的同步上传和需要在请求结束后继续运行的异步任务会另存临时录音。
+
 普通转写默认启用分句和时间戳。将 `ASR_ENABLE_DIARIZATION` 设为 `1` 后重启服务，可在分句结果中获得录音内的说话人编号 `spk`。编号由模型逐条录音估计，同一个人在短片段拼接的录音中可能被分配到不同编号。
 
 开启说话人分离后，如已知录音有两名说话人，可在上传接口或路径识别接口的查询参数中传入 `speaker_count=2`。允许值为 1–15。省略时由模型估计人数。
@@ -135,13 +137,13 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 
 用 `Location` 查询任务。`status` 为 `queued` 或 `running` 时继续轮询，可按 `Retry-After` 指定的秒数等待。`succeeded` 的 `result` 与同步响应一致，`failed` 的 `error` 提供 `status_code` 和 `detail`。找不到任务时返回 HTTP `404`。
 
-默认最多接受 8 个等待或执行中的任务，超额返回 HTTP `503`。单个后台执行线程按提交顺序处理任务，转写时仍使用共享 GPU 推理槽。后台任务额外有一个排队名额。完成后的录音临时文件会被删除，结果保存在服务进程中，默认可查询 15 分钟，最多保留最近 64 份。服务会主动清理超过保留期的结果。重启会清空任务状态。
+默认有 8 个任务名额，正在保存录音、排队和执行的任务都占用名额。接口在复制任务录音前预留名额，满载时返回 HTTP `503` 和 `Retry-After: 1`。保存失败或入队前检测到客户端断开，会清理录音并释放名额。成功入队的任务独立运行，转写时使用共享 GPU 推理槽。后台任务额外有一个推理排队名额。完成后的录音临时文件会被删除，结果保存在服务进程中，默认可查询 15 分钟，最多保留最近 64 份。服务会主动清理超过保留期的结果。重启会清空任务状态。
 
 已接收的任务会在等待预算内等模型子进程恢复，再开始推理。默认预算是从受理到开始模型推理的 300 秒，包含后台排队、解码和等待 GPU。在期限内未开始推理的任务标为 `failed`，`error.status_code` 为 `408`，并释放后台队列名额。已进入推理的任务使用单独的推理时限。
 
 #### DELETE /api/v1/asr/jobs/{job_id}
 
-取消尚未开始推理的任务，返回 HTTP `200` 和 `status: "canceled"`。可以重复取消，或通过查询接口读取该状态。取消会释放后台队列名额，排队时立即删除临时录音，解码中的录音由预处理退出后清理。任务已开始推理或已结束时返回 `409`。
+取消尚未开始推理的任务，返回 HTTP `200` 和 `status: "canceled"`。可以重复取消，或通过查询接口读取该状态。排队中的任务被取消或过期时，服务先更新状态并释放名额，再删除临时录音。删除期间其他请求可查询状态、提交新任务。已经开始解码的录音在预处理退出后清理。任务已开始推理或已结束时返回 `409`。
 
 #### GET /api/v1/asr/health
 健康检查
@@ -204,6 +206,60 @@ ffmpeg -f s16le -ar 24000 -ac 1 -i tts.pcm tts.wav
 
 首块音频前的错误仍返回 JSON 和相应的 HTTP 状态码。传输开始后发生故障时，连接会提前结束，客户端应将截断当作未完成。每次写入客户端默认最多等待 10 秒，待发送缓冲区最多保留 8 块音频。客户端在排队时断开会取消等待。模型已开始合成时，客户端断开、写入超时或缓冲区满会通知模型在安全边界停止。模型清理当前请求后才释放推理槽，超过硬截止时仍会触发进程恢复。
 
+#### WebSocket /api/v1/tts/synthesize/duplex
+
+把大模型每次新增的文本送入同一次 CosyVoice2 推理，同时接收可播放的音频。每个连接合成一条回答。收到 `ready` 后开始发送，音色可用查询参数 `speaker` 指定。普通文本随到随送。验证码、工单号等字段可以跨帧，服务会暂存可能属于编号的末尾文本，直到能确定读法或收到 `end`。例如依次发送“验证”“码00”“1234。”，模型收到“验证码零零一二三四。”。金额、日期等沿用模型原有读法，`<|…|>` 控制标记完整传入模型。短回答的首块音频可能在 `end` 后才就绪。
+
+服务接受连接并发送 `ready` 共用一次写入时限（默认 10 秒）。握手或首帧发送超时时，服务结束该请求，模型尚未开始合成。
+
+可按连接指定 `prompt_mode`。默认的 `zero_shot` 同时使用参考文本和参考音频。遇到句首多读参考语尾音时，可以使用 `/api/v1/tts/synthesize/duplex?prompt_mode=cross_lingual`。这是 CosyVoice2 提供的推理模式，中文也可以使用。它保留声学模型的参考音色，省去语言模型的参考提示，合成音色与参考录音的相似度可能降低。
+
+| 方向 | 帧 | 含义 |
+| --- | --- | --- |
+| 服务端 → 客户端 | `{"type":"ready","request_id":"…"}` | 可以开始发送文本 |
+| 客户端 → 服务端 | `{"type":"text","text":"您好"}` | 本次新增的文字，按顺序发送，保留词间空格 |
+| 客户端 → 服务端 | `{"type":"end"}` | 文本已发完，继续接收音频 |
+| 服务端 → 客户端 | `{"type":"audio","format":"s16le","sample_rate":24000,"channels":1}` | 首个二进制帧之前的音频格式 |
+| 服务端 → 客户端 | 二进制帧 | 单声道 PCM，按接收顺序播放 |
+| 服务端 → 客户端 | `{"type":"done"}` 或 `{"type":"error","status":503,"detail":"…"}` | 完整结束或失败，随后关闭连接 |
+
+每条回答最多 1000 个字符，相邻输入帧最多间隔 15 秒。累计有 4 个可送入模型的非空白字符后，服务才申请推理槽。比如只发了“验证码00”时，其他请求仍可使用 GPU。收到 `end` 会提交剩余文本，短回答也能合成。推理开始后仍会占槽等后续输入。生成途中可以关闭 WebSocket 取消本次合成。只有收到 `done` 才算完整。队列繁忙或模型冷却时，`error` 帧中的 `retry_after_seconds` 表示建议等待的秒数。下面的适配函数接收大模型的异步文本迭代器，`on_pcm` 可把音频块送入播放器或写入文件。
+
+```python
+import json
+
+import anyio
+import websockets
+
+
+async def speak(deltas, on_pcm, url="ws://127.0.0.1:8081/api/v1/tts/synthesize/duplex"):
+    async with websockets.connect(url) as ws:
+        assert json.loads(await ws.recv())["type"] == "ready"
+
+        async def send_text():
+            async for delta in deltas:
+                if delta:
+                    await ws.send(json.dumps({"type": "text", "text": delta}, ensure_ascii=False))
+            await ws.send('{"type":"end"}')
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(send_text)
+            while True:
+                frame = await ws.recv()
+                if isinstance(frame, bytes):
+                    await on_pcm(frame, rate)
+                    continue
+                event = json.loads(frame)
+                if event["type"] == "audio":
+                    rate = event["sample_rate"]
+                elif event["type"] == "done":
+                    return
+                elif event["type"] == "error":
+                    raise RuntimeError(event["detail"])
+```
+
+短对话可设置 `TTS_DUPLEX_LOW_LATENCY=1` 并重启服务。该配置在双向流中跳过未使用的文本词表预测，非收尾音频块最多用 8 步做声学转换，收尾仍用模型原有的 10 步。较长回答或大模型中途停顿时，播放空档可能增加。可用下方双向流回放脚本与默认配置对比后选择。
+
 #### GET /api/v1/tts/speakers
 获取已配置的说话人列表。读取列表无需加载合成模型。
 
@@ -233,20 +289,24 @@ ffmpeg -f s16le -ar 24000 -ac 1 -i tts.pcm tts.wav
 }
 ```
 
-ASR 的文件复制与 FFmpeg 解码占用独立的 CPU 预处理槽，默认可同时处理两项，最多等待 0.5 秒。解码完成后才进入 ASR 和 TTS 共享的单 GPU 推理队列。已有后台任务等待时，最多让 3 个前台请求先获得 GPU，随后给后台任务一次机会。前台通常在 ASR 和 TTS 间交替，同类按入队顺序执行。普通转写中，至多连续处理两条 10 秒以内的短录音。如果等待中的 TTS 距离排队截止不到 0.5 秒，就先执行 TTS。
+ASR 的文件复制与解码占用独立的 CPU 预处理槽，默认可同时处理两项，最多等待 0.5 秒。对于常见的 16 kHz、单声道、16 位 PCM WAV，以及同规格的小端裸 PCM 文件，服务直接读取采样。需要重采样、混音或使用其他编码和布局时，由 FFmpeg 解码。解码完成后才进入 ASR 和 TTS 共享的单 GPU 推理队列。已有后台任务等待时，最多让 3 个前台请求先获得 GPU，随后给后台任务一次机会。前台通常在 ASR 和 TTS 间交替，同类按入队顺序执行。普通转写中，至多连续处理两条 10 秒以内的短录音。如果等待中的 TTS 距离排队截止不到 0.5 秒，就先执行 TTS。
 
 同步和流式接口使用前台队列，默认最多 3 个等待名额，每个最多等待 8 秒。预处理繁忙、推理队列已满或等待超时时响应 HTTP 503，并返回 `Retry-After: 1`。需要在 6 秒后更早返回繁忙时，可设 `INFERENCE_WAIT_SECONDS=6`。将同步等待时间或长度设为 0 可以关闭同步排队。GPU 部署使用一个 Uvicorn worker。
 
-同步 ASR 和仅返回合成信息的 TTS 请求在排队时收到客户端断开通知，会释放排队名额。同步 ASR 在解码中断开，或后台转写在解码时被取消或到达等待截止，会停止对应的 FFmpeg 进程并释放预处理槽。已进入模型的识别继续执行至完成或超时。
+同步 ASR 和仅返回合成信息的 TTS 请求在排队时收到客户端断开通知，会释放排队名额。仅返回合成信息的 TTS 请求在推理中断开时，模型会在安全边界停止，清理后释放推理槽。同步 ASR 在复制上传文件时也会逐块检查断开通知。同步请求在解码中断开，或后台任务在解码时被取消或到期，服务会停止读取 WAV 或终止对应的 FFmpeg 进程，随后释放预处理槽。已进入模型的识别继续执行至完成或超时。
 
-模型运行在独立的子进程中。推理默认最多执行 120 秒，超时请求返回 HTTP 504。整段 WAV 合成接近截止时会尝试在 token 生成或声学转换前的安全边界退出，成功退出后原进程可继续处理请求。超过硬截止时，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
+模型运行在独立的子进程中。推理默认最多执行 120 秒。JSON、WAV 及流式合成接近截止时会尝试在生成 token 或开始声学转换前退出，成功清理后原进程可继续处理请求。超时发生在 HTTP 响应开始前会返回 504，已开始传输的 HTTP 音频会提前结束，WebSocket 则发送状态为 504 的错误帧。超过硬截止时，服务终止原进程并重新加载 ASR。恢复默认尝试 3 次，首次立即尝试，后续等待 2 秒、4 秒，退避上限为 30 秒。解码、排队和推理分别计算时限。
 
-实时对话部署可设置 `INFERENCE_INTERACTIVE_GRACE_SECONDS=0.12`。空闲时，新来的 TTS 可短暂等待尚在解码的短 ASR。队列中，流式合成可以有条件地优先于已等待的整段合成，连续最多一次。已经开始的推理会继续执行。异步转写与实时对话同时运行时，可将 `INFERENCE_FOREGROUND_BURST` 设为 1，让已在等待的后台任务更早获得推理槽。整段合成可以单独增加等待时限，流式合成和同步 ASR 继续使用 `INFERENCE_WAIT_SECONDS`。
+实时对话部署可设置 `INFERENCE_INTERACTIVE_GRACE_SECONDS=0.12`。空闲时，新来的 TTS 可短暂等待尚在解码的短 ASR。短 ASR 可直接获得空闲执行槽，即使等待名额已用完。队列中，流式合成可以有条件地优先于已等待的整段合成，连续最多一次。已经开始的推理会继续执行。异步转写与实时对话同时运行时，可将 `INFERENCE_FOREGROUND_BURST` 设为 1，让已在等待的后台任务更早获得推理槽。实时配置会给整段合成至少 36 秒排队时间，可用 `INFERENCE_FULL_TTS_WAIT_SECONDS` 覆盖。
+
+在实时配置下，如果短 ASR 运行后还有优先名额，队首的中等 ASR 可以使用一次，前提是所有等待中的 TTS 距离排队截止都超过 1 秒。中等 ASR 指超过 10 秒、最多 30 秒且未开启说话人分离的同步录音。它默认沿用同步排队时限。需要多等一会儿以吸收已开始的 TTS 时，可以单设 `INFERENCE_MEDIUM_ASR_WAIT_SECONDS=12`。全局关闭同步排队时，这个设置不会开启排队。
+
+以下是短对话与中等同步转写混跑的本地配置，使用默认的前台优先次数 3、短 ASR 优先次数 2。
 
 ```powershell
+$env:TTS_DUPLEX_LOW_LATENCY = "1"
 $env:INFERENCE_INTERACTIVE_GRACE_SECONDS = "0.12"
-$env:INFERENCE_FOREGROUND_BURST = "1"
-$env:INFERENCE_FULL_TTS_WAIT_SECONDS = "36"
+$env:INFERENCE_MEDIUM_ASR_WAIT_SECONDS = "12"
 .\scripts\start-local.ps1
 ```
 
@@ -287,7 +347,7 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | ASR_MAX_AUDIO_SECONDS | 300 | 音频时长上限（秒） |
 | ASR_PREPROCESS_SLOTS | 2 | 文件复制和音频解码的并发上限 |
 | ASR_PREPROCESS_WAIT_SECONDS | 0.5 | 同步请求等待预处理槽的最长时间（秒） |
-| ASR_MAX_PENDING_JOBS | 8 | 等待及执行中的异步任务总数上限 |
+| ASR_MAX_PENDING_JOBS | 8 | 保存录音、等待及执行中的异步任务总数上限 |
 | ASR_MAX_JOB_RESULTS | 64 | 保留的已完成或失败任务数上限 |
 | ASR_JOB_RESULT_TTL_SECONDS | 900 | 任务结果保留时间（秒） |
 | ASR_JOB_WAIT_SECONDS | 300 | 从异步任务受理到开始模型推理的最长时间（秒） |
@@ -297,11 +357,14 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | TTS_MAX_BODY_BYTES | 16384 | TTS 合成 JSON 请求体字节上限 |
 | TTS_STREAM_WRITE_SECONDS | 10 | 流式 TTS 单次向客户端写入的时限（秒） |
 | TTS_STREAM_FLOW_STEPS | 10 | 非收尾流式音频块的声学迭代步数，范围 6–10 |
+| TTS_DUPLEX_LOW_LATENCY | 0 | 双向流短对话配置，启用后省去未使用的文本预测，非收尾声学迭代最多 8 步 |
+| TTS_COMPACT_PROJECTIONS | 0 | 显存紧张时可设为 1 并重启服务。模型加载后以 FP16 保存原本就按 FP16 计算的 Qwen2 解码层线性投影，本地 CosyVoice2 模型约节省 676 MiB 常驻权重显存。首次加载仍需容纳原始权重。 |
+| INFERENCE_MEDIUM_ASR_WAIT_SECONDS | 跟随 INFERENCE_WAIT_SECONDS | 中等同步 ASR 的排队时限（秒），0 表示不排队 |
 | TTS_WAV_SEGMENTED | 0 | 设为 1 后，长 WAV 在可用的语句边界允许排队请求先执行 |
 | INFERENCE_MAX_WAITERS | 3 | 每个进程允许等待的请求数 |
 | INFERENCE_WAIT_SECONDS | 8 | 请求等待推理槽的最长时间（秒） |
 | INFERENCE_INTERACTIVE_GRACE_SECONDS | 0 | 启用流式优先时，空闲队列为同时到达的短 ASR 保留的时间（秒） |
-| INFERENCE_FULL_TTS_WAIT_SECONDS | 跟随 `INFERENCE_WAIT_SECONDS` | 整段 TTS 接口的排队时限（秒） |
+| INFERENCE_FULL_TTS_WAIT_SECONDS | 普通配置跟随 `INFERENCE_WAIT_SECONDS`，实时配置至少 36 秒 | 整段 TTS 接口的排队时限（秒），显式设为 0 时关闭整段 TTS 排队 |
 | INFERENCE_FOREGROUND_BURST | 3 | 后台任务等待期间允许优先执行的前台请求数，设为 0 时后台优先 |
 | INFERENCE_SHORT_ASR_BURST | 2 | 前台 TTS 等待期间可连续优先执行的短 ASR 数，设为 0 时关闭短录音优先 |
 | INFERENCE_STARTUP_SECONDS | 180 | 模型子进程 ASR 启动时限（秒） |
@@ -341,6 +404,21 @@ GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并
 
 ```powershell
 .\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py .\audio\smoke-asr.wav --compare-wav-segmentation --rounds 3 --report .\tmp\benchmark-wav-segmentation.json
+```
+
+要测大模型供字速度对播放的影响，先启动本地服务，再用同一句话运行下面两次回放。脚本按每两字 120 毫秒发送文本，第二次在中途额外停 2 秒。`first_ms` 是第一段文字发出至收到首块 PCM 的耗时。`stall_total_ms` 和 `stall_max_ms` 按首块到达就播放、后续音频按时长累积来估算总断音时间和最长单次断音；不包括播放器和音频设备的延迟。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-duplex.py "您好，您的预约已经确认，请在明天下午三点到前台办理。"
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-duplex.py "您好，您的预约已经确认，请在明天下午三点到前台办理。" --pause 2 --wav .\tmp\paused.wav
+```
+
+定位长回答断音时，加 `--trace-chunks`。脚本会用 `?trace_chunks=true` 连接，每个二进制音频帧之后多收一个 `chunk_timing` 事件。`index` 从 0 开始，`generated_ms` 是模型进程备好该块 PCM 的时刻，`sent_ms` 是服务端完成 WebSocket 写入的时刻，两者均相对服务端连接开始。`arrival_ms` 使用客户端时钟。跨机器比较时，看同一侧相邻块的间隔。`worker_stall_total_ms`、`server_stall_total_ms` 和 `stall_total_ms` 分别按这三个时间点估算累计播放空档；`max_model_to_send_ms` 给出单块从模型侧就绪到服务端写完的最大耗时。
+
+验证起始文字停顿是否阻塞 ASR 时，可用以下命令。将 WAV 路径换成一段不超过 10 秒的本地语音。脚本发送前两个字后暂停 8 秒，同时向同一服务提交 ASR，在 `concurrent_asr` 中记录 HTTP 状态和耗时。此选项使用 `requirements-test.txt` 中的 httpx。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-duplex.py "您好，请到前台办理预约。" --pause-after-first --pause 8 --asr-wav .\audio\short.wav --trace-chunks
 ```
 
 使用 `--compare-stream-flow-steps` 会分别启动并预热两个配置，在同一台机器和同一条文本上记录首块音频、首次声学转换和总耗时。

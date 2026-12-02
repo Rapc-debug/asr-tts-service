@@ -6,6 +6,7 @@ import math
 import os
 import wave
 from contextlib import closing, contextmanager
+from queue import Queue
 from threading import Event
 from time import monotonic, perf_counter
 
@@ -175,15 +176,19 @@ def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None 
             return {"audio": _join_wav(parts)}
         with inference_slot(kind="tts", stop=stop):
             check_client(stop)
-            return _call_synthesis(**arguments, stop=stop if include_audio else None)
+            return _call_synthesis(**arguments, stop=stop)
 
 
-def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):
+def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None, text_updates: Queue | None = None,
+                trace_chunks: bool = False, cross_lingual: bool = False):
     started = perf_counter()
     with inference_slot(kind="tts", streaming=True, stop=disconnected), _tts_errors(), measure_stage("tts_stream"):
         if disconnected is not None and disconnected.is_set():
             return
-        with closing(worker.stream(text=text, speaker=speaker, stop=disconnected)) as chunks:
+        options = {"trace_chunks": True} if trace_chunks else {}
+        if cross_lingual:
+            options["cross_lingual"] = True
+        with closing(worker.stream(text=text, speaker=speaker, stop=disconnected, text_updates=text_updates, **options)) as chunks:
             first = next(chunks, None)
             if first is None:
                 if disconnected is not None and disconnected.is_set():
@@ -192,6 +197,28 @@ def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):
             record_stage("tts_first_audio", started)
             yield first
             yield from chunks
+
+
+class PCMBuffer:
+    """Drain the model independently of the network, with bounded queued audio."""
+
+    def __init__(self):
+        self.output, self.pending = create_memory_object_stream(STREAM_BUFFER_CHUNKS)
+        self.error = None
+
+    def produce(self, chunks):
+        try:
+            with closing(chunks):
+                for chunk in chunks:
+                    from_thread.run_sync(self.output.send_nowait, chunk)
+        except WouldBlock:
+            self.error = StreamDeliveryError("client_backpressure")
+        except (BrokenResourceError, ClosedResourceError):
+            pass
+        except Exception as exc:
+            self.error = exc
+        finally:
+            from_thread.run_sync(self.output.close)
 
 
 class PCMResponse(StreamingResponse):
@@ -206,25 +233,9 @@ class PCMResponse(StreamingResponse):
         })
 
     async def __call__(self, scope, receive, send):
-        output, pending = create_memory_object_stream(STREAM_BUFFER_CHUNKS)
-        producer_error = None
+        buffer = PCMBuffer()
+        pending = buffer.pending
         delivery_outcome = None
-
-        def produce():
-            nonlocal producer_error
-            # Keep reading from the model independently of ASGI network writes.
-            with closing(self.chunks):
-                try:
-                    for chunk in self.chunks:
-                        from_thread.run_sync(output.send_nowait, chunk)
-                except WouldBlock:
-                    producer_error = StreamDeliveryError("client_backpressure")
-                except (BrokenResourceError, ClosedResourceError):
-                    pass
-                except Exception as exc:
-                    producer_error = exc
-                finally:
-                    from_thread.run_sync(output.close)
 
         async def write(message):
             try:
@@ -246,14 +257,14 @@ class PCMResponse(StreamingResponse):
         headers_sent = False
         started = perf_counter()
         async with create_task_group() as group:
-            group.start_soon(run_in_threadpool, produce)
+            group.start_soon(run_in_threadpool, buffer.produce, self.chunks)
             group.start_soon(watch_disconnect)
             try:
                 async with pending:
                     try:
                         sample_rate, first_chunk = await pending.receive()
                     except EndOfStream:
-                        raise producer_error or HTTPException(500, "语音合成未返回音频") from None
+                        raise buffer.error or HTTPException(500, "语音合成未返回音频") from None
                     self.headers["X-Audio-Sample-Rate"] = str(sample_rate)
                     started = perf_counter()
                     await write({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
@@ -261,10 +272,10 @@ class PCMResponse(StreamingResponse):
                     await write({"type": "http.response.body", "body": first_chunk, "more_body": True})
                     async for _, pcm in pending:
                         await write({"type": "http.response.body", "body": pcm, "more_body": True})
-                    if isinstance(producer_error, HTTPException):
-                        raise StreamDeliveryError(f"model_http_{producer_error.status_code}") from producer_error
-                    if producer_error is not None:
-                        raise producer_error
+                    if isinstance(buffer.error, HTTPException):
+                        raise StreamDeliveryError(f"model_http_{buffer.error.status_code}") from buffer.error
+                    if buffer.error is not None:
+                        raise buffer.error
                     await write({"type": "http.response.body", "body": b"", "more_body": False})
                     if delivery_outcome is None:
                         delivery_outcome = "ok"

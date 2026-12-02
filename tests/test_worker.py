@@ -26,7 +26,9 @@ def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
                                      ("tts_flow", "finished"), ("tts_vocoder", "started")):
                     connection.send(("progress", (phase, event), None))
                 sleep(60)
-            if operation == "tts" and arguments.get("stop_at_deadline"):
+            if operation in ("tts", "tts_stream") and arguments.get("stop_at_deadline"):
+                if arguments.get("emit_chunk"):
+                    connection.send(("chunk", (24000, b"ab"), "ready"))
                 sleep(max(0, arguments["deadline"] - monotonic()))
                 connection.send(("deadline", None, "ready"))
                 continue
@@ -235,16 +237,24 @@ class WorkerTests(TestCase):
         self.assertEqual(runtime.call("asr"), pid)
         self.assertEqual(runtime.tts_retry_after(), 0)
 
-    def test_cooperative_wav_timeout_does_not_restart_worker_or_trigger_cooldown(self):
+    def test_cooperative_synthesis_timeouts_keep_the_worker_before_and_after_audio(self):
         runtime = InferenceWorker(
             startup_seconds=20, execution_seconds=1.5, target=fake_model_process, tts_timeout_threshold=1,
         )
         self.addCleanup(runtime.close)
         runtime.start()
         pid = runtime.call("pid")
-        with self.assertRaises(WorkerRequestTimeout):
-            runtime.call("tts", include_audio=True, stop_at_deadline=True)
-        self.assertEqual(runtime.call("asr"), pid)
+        for include_audio in (True, False):
+            with self.assertRaises(WorkerRequestTimeout):
+                runtime.call("tts", include_audio=include_audio, stop_at_deadline=True)
+            self.assertEqual(runtime.call("asr"), pid)
+        for emit_chunk in (True, False):
+            stream = runtime.stream(stop_at_deadline=True, emit_chunk=emit_chunk)
+            if emit_chunk:
+                self.assertEqual(next(stream), (24000, b"ab"))
+            with self.assertRaises(WorkerRequestTimeout):
+                next(stream)
+            self.assertEqual(runtime.call("asr"), pid)
         self.assertEqual(runtime.tts_retry_after(), 0)
 
     def test_consecutive_tts_timeouts_survive_worker_restarts(self):

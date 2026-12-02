@@ -53,6 +53,17 @@ def _set_stream_flow_steps(original, steps):
     return decode
 
 
+def _speech_decoder_step(decoder):
+    # The pinned CosyVoice Qwen2Encoder consumes only the last hidden state and
+    # KV cache. Its separate speech head predicts the next audio token.
+    def step(xs, masks, cache=None):
+        result = decoder(inputs_embeds=xs, attention_mask=masks[:, -1, :], past_key_values=cache,
+                         use_cache=True, output_hidden_states=False, return_dict=True)
+        return result.last_hidden_state, result.past_key_values
+
+    return step
+
+
 def check_canceled(canceled):
     if canceled is not None and canceled():
         raise SynthesisCanceled
@@ -81,11 +92,13 @@ def _stop_token_iterator(original, stop, deadline, canceled):
 
 
 @contextmanager
-def observe_synthesis(model, progress, *, deadline=None, canceled=None, stream_flow_steps=10):
+def observe_synthesis(model, progress, *, deadline=None, canceled=None, stream_flow_steps=10,
+                      duplex_decoder=False, duplex_masks=False, input_closed=None):
     failures = {}
     sessions = set()
     token_threads = set()
-    closed = Event()
+    # An acoustic failure must also wake a token thread waiting for the next LLM text frame.
+    closed = input_closed if input_closed is not None else Event()
     run_tokens = model.llm_job
     convert_tokens = model.token2wav
 
@@ -142,6 +155,21 @@ def observe_synthesis(model, progress, *, deadline=None, canceled=None, stream_f
         decoder = model.flow.decoder
         stages.append((decoder, "forward", _set_stream_flow_steps(decoder.forward, stream_flow_steps)))
     llm = getattr(model, "llm", None)
+    if duplex_masks:
+        from cosyvoice.flow import decoder as acoustic
+        from cosyvoice.utils.mask import subsequent_chunk_mask
+        from app.tts.attention import static_chunk_masks
+
+        if type(getattr(model.flow.decoder, "estimator", None)) is acoustic.CausalConditionalDecoder:
+            stages.append((acoustic, "add_optional_chunk_mask",
+                           static_chunk_masks(acoustic.add_optional_chunk_mask, subsequent_chunk_mask)))
+    if duplex_decoder:
+        from cosyvoice.llm.llm import Qwen2Encoder
+        from transformers import Qwen2ForCausalLM
+
+        encoder = getattr(llm, "llm", None)
+        if type(encoder) is Qwen2Encoder and type(encoder.model) is Qwen2ForCausalLM:
+            stages.append((encoder, "forward_one_step", _speech_decoder_step(encoder.model.get_decoder())))
     for name in ("inference", "inference_bistream"):
         generate = getattr(llm, name, None)
         if generate is not None:

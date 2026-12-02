@@ -12,6 +12,16 @@ spec.loader.exec_module(benchmark)
 
 
 class BenchmarkTests(TestCase):
+    def test_duplex_playback_uses_accumulated_audio_before_counting_an_underrun(self):
+        spec = spec_from_file_location("benchmark_duplex", Path(benchmark.__file__).with_name("benchmark-duplex.py"))
+        duplex = module_from_spec(spec)
+        spec.loader.exec_module(duplex)
+        chunks = [{"arrival_ms": at, "audio_ms": duration} for at, duration in
+                  ((500, 300), (600, 300), (1050, 100), (1300, 200), (1600, 100))]
+        self.assertEqual(duplex.playback_metrics(chunks),
+                         {"first_ms": 500, "audio_ms": 1000, "stalls": 2,
+                          "stall_total_ms": 200, "stall_max_ms": 100})
+
     def test_truncated_stream_is_recorded_but_not_counted_or_exported_as_complete(self):
         response = Mock(status=200)
         response.getheaders.return_value = [("X-Request-ID", "sample-request")]

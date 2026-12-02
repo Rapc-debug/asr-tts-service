@@ -4,17 +4,19 @@ import logging
 import math
 import multiprocessing
 import os
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, perf_counter_ns
 
 from app.telemetry import record_gpu_snapshot, request_id
 
 logger = logging.getLogger("uvicorn.error.service")
 TTS_OPERATIONS = ("tts", "tts_stream", "tts_prepare", "warmup")
 TTS_CANCEL = "cancel_tts"
+TTS_INPUT = "tts_text_delta"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -75,7 +77,7 @@ def _progress_sender(connection, send_lock):
     return report, close
 
 
-def _tts_cancel_checker(connection, identifier):
+def _tts_cancel_checker(connection, identifier, pending_text=None):
     # Token decoding and the acoustic pipeline may both check for cancellation.
     read_lock = Lock()
     canceled = False
@@ -83,14 +85,37 @@ def _tts_cancel_checker(connection, identifier):
     def check():
         nonlocal canceled
         with read_lock:
-            if not canceled and connection.poll():
-                operation, _, request = connection.recv()
-                if operation != TTS_CANCEL or request != identifier:
+            while not canceled and connection.poll():
+                operation, payload, request = connection.recv()
+                if request != identifier:
                     raise RuntimeError("Unexpected synthesis control message")
-                canceled = True
+                if operation == TTS_CANCEL:
+                    canceled = True
+                elif operation == TTS_INPUT and pending_text is not None:
+                    pending_text.extend(payload)
+                else:
+                    raise RuntimeError("Unexpected synthesis control message")
             return canceled
 
     return check
+
+
+def _text_fragments(first, pending, canceled, deadline, closed):
+    from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, check_canceled
+
+    yield first
+    while not closed.is_set():
+        check_canceled(canceled)
+        if monotonic() >= deadline:
+            raise SynthesisDeadlineExceeded
+        if not pending:
+            closed.wait(0.02)
+            continue
+        fragment = pending.popleft()
+        if fragment is None:
+            return
+        yield fragment
+    raise SynthesisCanceled
 
 
 def serve_models(connection):
@@ -109,15 +134,21 @@ def serve_models(connection):
                 operation, arguments, identifier = connection.recv()
             except EOFError:
                 return
-            if operation == TTS_CANCEL:
-                # A stop can arrive just after the final audio was generated.
+            if operation in (TTS_CANCEL, TTS_INPUT):
+                # In-flight controls can arrive after a synthesis error.
                 continue
             token = request_id.set(identifier)
             progress, close_progress = _progress_sender(connection, send_lock) if operation in TTS_OPERATIONS else (None, None)
             try:
                 canceled = None
-                if operation in ("tts_prepare", "tts_stream") or (operation == "tts" and arguments.get("include_audio")):
-                    canceled = _tts_cancel_checker(connection, identifier)
+                if operation in ("tts_prepare", "tts_stream", "tts"):
+                    pending_text = deque() if operation == "tts_stream" and arguments.pop("incremental", False) else None
+                    canceled = _tts_cancel_checker(connection, identifier, pending_text)
+                    if pending_text is not None:
+                        input_closed = Event()
+                        arguments["text"] = _text_fragments(arguments["text"], pending_text, canceled,
+                                                            arguments["deadline"], input_closed)
+                        arguments["input_closed"] = input_closed
                     check_canceled(canceled)
                 if operation == "boot":
                     asr = get_asr_service()
@@ -135,10 +166,13 @@ def serve_models(connection):
                     result["_worker_ms"] = (perf_counter() - started) * 1000
                     result["_timings"] = timings
                 elif operation == "tts_stream":
+                    trace_chunks = arguments.pop("trace_chunks", False)
                     with closing(get_tts_service(progress=progress).stream_pcm(
                         **arguments, progress=progress, canceled=canceled,
                     )) as chunks:
                         for chunk in chunks:
+                            if trace_chunks:
+                                chunk = (*chunk, perf_counter_ns())
                             with send_lock:
                                 connection.send(("chunk", chunk, tts_status()))
                     result = None
@@ -288,7 +322,8 @@ class InferenceWorker:
         with closing(self._messages(operation, arguments, seconds)) as messages:
             return next(messages)
 
-    def _messages(self, operation: str, arguments: dict, seconds: float, *, stop: Event | None = None):
+    def _messages(self, operation: str, arguments: dict, seconds: float, *, stop: Event | None = None,
+                  text_updates: Queue | None = None):
         connection = self._connection
         identifier = request_id.get()
         replies = Queue(maxsize=1)
@@ -312,6 +347,15 @@ class InferenceWorker:
                         if not cancel_sent and stop.is_set():
                             connection.send((TTS_CANCEL, {}, identifier))
                             cancel_sent = True
+                        if text_updates is not None and not cancel_sent:
+                            batch = []
+                            while True:
+                                try:
+                                    batch.append(text_updates.get_nowait())
+                                except Empty:
+                                    break
+                            if batch:
+                                connection.send((TTS_INPUT, batch, identifier))
                         if not connection.poll(0.05):
                             continue
                     reply = connection.recv()
@@ -324,8 +368,8 @@ class InferenceWorker:
         started = last_at = monotonic()
         deadline = started + seconds
         model_arguments = arguments
-        if operation == "tts" and arguments.get("include_audio"):
-            # Let an advancing WAV request stop at a token boundary before the
+        if operation in ("tts", "tts_stream"):
+            # Let an advancing synthesis stop at a token boundary before the
             # parent must terminate a stalled worker at the hard deadline.
             model_arguments = {**arguments, "deadline": deadline - min(2, seconds / 10)}
         sample_gpu = operation in TTS_OPERATIONS and self._health.cuda_available
@@ -387,11 +431,14 @@ class InferenceWorker:
         )
         return result
 
-    def stream(self, *, stop: Event | None = None, **arguments):
-        return self._execute("tts_stream", arguments, stop=stop if stop is not None else Event())
+    def stream(self, *, stop: Event | None = None, text_updates: Queue | None = None, **arguments):
+        if text_updates is not None:
+            arguments["incremental"] = True
+        return self._execute("tts_stream", arguments, stop=stop if stop is not None else Event(),
+                             text_updates=text_updates)
 
     def _execute(self, operation: str, arguments: dict, *, stop: Event | None = None,
-                 deadline: float | None = None, reset_tts_timeouts: bool = True):
+                 deadline: float | None = None, reset_tts_timeouts: bool = True, text_updates: Queue | None = None):
         is_tts = operation in TTS_OPERATIONS
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
@@ -413,7 +460,7 @@ class InferenceWorker:
             if is_tts and tts in ("cold", "failed"):
                 self._health = replace(self._health, tts="loading")
             discarded = False
-            with closing(self._messages(operation, arguments, seconds, stop=stop)) as replies:
+            with closing(self._messages(operation, arguments, seconds, stop=stop, text_updates=text_updates)) as replies:
                 while True:
                     try:
                         status, result, tts = next(replies)

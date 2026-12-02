@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -13,8 +14,8 @@ from pathlib import Path
 from time import monotonic, perf_counter
 
 from app.telemetry import cosyvoice_text_filter, measure_stage
-from app.tts.diagnostics import SynthesisCanceled, check_canceled, observe_synthesis, phase
-from app.tts.text import spoken_text
+from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, check_canceled, observe_synthesis, phase
+from app.tts.text import spoken_fragments, spoken_text
 
 logger = logging.getLogger("uvicorn.error.service")
 _cosyvoice_spec = find_spec("cosyvoice")
@@ -29,6 +30,8 @@ TTS_WAV_SEGMENTED = os.getenv("TTS_WAV_SEGMENTED", "0").strip().lower() in {"1",
 TTS_STREAM_FLOW_STEPS = int(os.getenv("TTS_STREAM_FLOW_STEPS", "10"))
 if not 6 <= TTS_STREAM_FLOW_STEPS <= 10:
     raise ValueError("TTS_STREAM_FLOW_STEPS must be between 6 and 10")
+TTS_DUPLEX_LOW_LATENCY = os.getenv("TTS_DUPLEX_LOW_LATENCY", "0").strip().lower() in {"1", "true", "yes", "on"}
+TTS_COMPACT_PROJECTIONS = os.getenv("TTS_COMPACT_PROJECTIONS", "0").strip().lower() in {"1", "true", "yes", "on"}
 WAV_SEGMENT_MIN_CHARS = 48
 INITIALIZATION_RETRY_SECONDS = 15
 
@@ -43,7 +46,7 @@ def _synthesis_scope(model, progress, *, canceled=None, **options):
         check_canceled(canceled)
         with observe_synthesis(model, progress, canceled=canceled, **options):
             yield
-    except SynthesisCanceled:
+    except (SynthesisCanceled, SynthesisDeadlineExceeded):
         import torch
 
         if torch.cuda.is_available():
@@ -104,6 +107,23 @@ def speaker_references() -> dict[str, SpeakerReference]:
     return references
 
 
+def _store_cuda_projections(model):
+    # The pinned CosyVoice2 llm_job runs these linear layers under FP16 autocast.
+    # Embeddings, normalization, the shared output head and other models keep their original dtype.
+    if not model.fp16 or model.device.type != "cuda" or hasattr(model.llm, "vllm"):
+        return
+    import torch
+    from cosyvoice.llm.llm import Qwen2Encoder
+    from transformers import Qwen2ForCausalLM
+
+    encoder = getattr(model.llm, "llm", None)
+    if type(encoder) is Qwen2Encoder and type(encoder.model) is Qwen2ForCausalLM:
+        for module in encoder.model.model.layers.modules():
+            if type(module) is torch.nn.Linear and module.weight.dtype == torch.float32:
+                module.half()
+        torch.cuda.empty_cache()
+
+
 class TTSService:
     def __init__(self):
         import torch
@@ -117,6 +137,8 @@ class TTSService:
         if not references:
             raise ValueError("尚未配置可用音色")
         self.model = CosyVoice2(str(TTS_MODEL_PATH), fp16=torch.cuda.is_available())
+        if TTS_COMPACT_PROJECTIONS:
+            _store_cuda_projections(self.model.model)
         for speaker, reference in references.items():
             if not self.model.add_zero_shot_spk(reference.text, str(reference.wav), speaker):
                 raise RuntimeError(f"音色注册失败: {speaker}")
@@ -134,18 +156,25 @@ class TTSService:
             raise RuntimeError("CosyVoice2 did not return text segments")
         return segments
 
-    def stream_pcm(self, text: str, speaker: str, *, progress=None, canceled=None):
+    def stream_pcm(self, text: str | Generator, speaker: str, *, progress=None, canceled=None, deadline=None,
+                   input_closed=None, cross_lingual=False):
         import torch
 
         model = self.model.model
         initial_hop = model.token_hop_len
+        fast_duplex = TTS_DUPLEX_LOW_LATENCY and not isinstance(text, str)
+        model_text = spoken_text(text) if isinstance(text, str) else spoken_fragments(text)
+        if cross_lingual:
+            outputs = self.model.inference_cross_lingual(model_text, "", zero_shot_spk_id=speaker, stream=True)
+        else:
+            outputs = self.model.inference_zero_shot(model_text, "", "", zero_shot_spk_id=speaker, stream=True)
         has_audio = False
         try:
             with (
-                _synthesis_scope(model, progress, canceled=canceled, stream_flow_steps=TTS_STREAM_FLOW_STEPS),
-                closing(self.model.inference_zero_shot(
-                    spoken_text(text), "", "", zero_shot_spk_id=speaker, stream=True,
-                )) as outputs,
+                _synthesis_scope(model, progress, canceled=canceled, deadline=deadline, input_closed=input_closed,
+                                 stream_flow_steps=min(TTS_STREAM_FLOW_STEPS, 8) if fast_duplex else TTS_STREAM_FLOW_STEPS,
+                                 duplex_decoder=fast_duplex, duplex_masks=not isinstance(text, str)),
+                closing(outputs),
             ):
                 for output in outputs:
                     check_canceled(canceled)

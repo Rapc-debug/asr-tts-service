@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.asr_routes import router as asr_router
+from app.api.tts_duplex import router as duplex_router
 from app.api.tts_routes import router as tts_router
 from app.asr.jobs import asr_jobs
 from app.request_limits import RequestBodyLimit
@@ -60,6 +61,7 @@ app.add_middleware(RequestTelemetry)
 # 注册路由
 app.include_router(asr_router)
 app.include_router(tts_router)
+app.include_router(duplex_router)
 
 
 @app.get("/")
