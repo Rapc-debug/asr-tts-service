@@ -181,11 +181,13 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 #### POST /api/v1/tts/synthesize/audio
 文本转语音，返回音频文件
 
+验证码、工单号和编号等中文标签后的数字会逐位朗读，字母数字编号会分开读出。例如 `验证码290617` 会读作“验证码二九零六一七”，`编号 AX204` 会读作“编号 A X 二零四”。这一处理应用于各语音合成接口，JSON 返回原始文本。金额、日期和百分比沿用模型的原有读法。
+
 **请求**: 同上
 
 **响应**: audio/wav 文件
 
-设置 `TTS_WAV_SEGMENTED=1` 后，48 字及以上的文本可在合适的标点处切分。每段完成后，如果已有请求排队，整段合成会先让出推理槽，随后继续合成并返回一个 WAV。分段可能改变语句停顿。客户端断线会取消排队。分段合成会在当前段结束时跳过后续片段。首次获得推理槽后的总时限包含分段间的等待。
+设置 `TTS_WAV_SEGMENTED=1` 后，48 字及以上的文本可在合适的标点处切分。每段完成后，如果已有请求排队，整段合成会先让出推理槽，随后继续合成并返回一个 WAV。分段可能改变语句停顿。客户端断线后，排队中的请求会取消，正在合成的请求会在模型能安全退出时停止。模型清理当前请求后释放推理槽。首次获得推理槽后的总时限包含分段间的等待。
 
 #### POST /api/v1/tts/synthesize/stream
 
@@ -341,6 +343,12 @@ GitHub Actions 运行同一套测试，验证 Docker 验收脚本的语法，并
 
 ```powershell
 .\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py --compare-stream-flow-steps 10 8 --rounds 3 --report .\tmp\benchmark-stream-flow.json
+```
+
+批量试听可用 `--tts-text-file` 提供 UTF-8 文本，每行一条。加上 `--listening-dir` 后，脚本保存 A/B WAV、样本清单和单独的答案文件，并用本机 ASR 回转写。试听时先打开 `manifest.json` 看原文和文件名，再用 `answer-key.json` 查看步数。回转写可以辅助发现读音差异，音色与语调仍需试听判断。
+
+```powershell
+.\venv\tts\Scripts\python.exe .\scripts\benchmark-local.py --compare-stream-flow-steps 10 8 --tts-text-file .\texts.txt --listening-dir .\tmp\listening-10-8 --rounds 1 --report .\tmp\quality-10-8.json
 ```
 
 用 `--compare-wait-seconds 6 8` 在同一次预热后交替比较两种同步排队上限。`--rounds` 表示每种上限的轮数。对比时保持录音、TTS 文本和并发数一致，结合完成数和成功请求的端到端 P95 判断。异步任务收到 `202` 后，压测会继续等到任务完成，再计入完成数。可用 `--tts-text` 模拟实际业务的合成文本。

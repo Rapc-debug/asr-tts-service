@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import wave
+from array import array
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -118,12 +119,16 @@ def read_wav(path):
         return frames
 
 
-def pack_wav(frames):
+def wav_bytes(frames, sample_rate):
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as output:
-        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        output.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
         output.writeframes(frames)
-    return upload(buffer.getvalue())
+    return buffer.getvalue()
+
+
+def pack_wav(frames):
+    return upload(wav_bytes(frames, 16000))
 
 
 def request(port, path, payload=None, mime=None, *, audio=False):
@@ -180,13 +185,14 @@ def wait_for_job(port, submitted):
         sleep(0.3)
 
 
-def exercise_request(port, stages, item):
+def exercise_request(port, stages, item, *, listening_file=None):
     label, path, payload, mime = item
     started = perf_counter()
     response = request(port, path, payload, mime, audio=path in (WAV, STREAM))
     status, headers, body, elapsed, first = response
     outcome = str(status)
     submit_ms = None
+    audio = {}
     if path == JOBS and status == 202:
         submit_ms = round(elapsed, 1)
         try:
@@ -201,6 +207,14 @@ def exercise_request(port, stages, item):
             check_wav(body)
         elif path == STREAM:
             check_stream(response)
+            if listening_file is not None:
+                samples = array("h")
+                samples.frombytes(body)
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                listening_file.write_bytes(wav_bytes(body, 24000))
+                audio = {"file": listening_file.name, "audio_ms": round(len(samples) / 24, 1),
+                         "clipped_frames": samples.count(-32768) + samples.count(32767)}
         elif not json.loads(body)["text"]:
             raise RuntimeError(f"Empty transcript for {label}")
     identifier = headers.get("x-request-id")
@@ -212,7 +226,7 @@ def exercise_request(port, stages, item):
                 break
     return {"route": label, "status": status, "outcome": outcome, "ms": round(elapsed, 1), "submit_ms": submit_ms,
             "first_audio_ms": round(first, 1) if first is not None else None,
-            "request_id": identifier, "stages": measurements}
+            "request_id": identifier, "stages": measurements, **audio}
 
 
 def mixed_round(port, stages, workload):
@@ -334,26 +348,61 @@ def compare_flow_steps(args):
     variable = "TTS_STREAM_FLOW_STEPS"
     original = os.environ.get(variable)
     settings = {f"flow_{steps}": {"flow_steps": steps} for steps in args.compare_stream_flow_steps}
-    item = ("tts_stream", STREAM, json.dumps({"text": args.tts_text}).encode(), "application/json")
+    prompts = args.tts_prompts or [args.tts_text]
+    inputs = [("tts_stream", STREAM, json.dumps({"text": text}).encode(), "application/json") for text in prompts]
+    listening = args.listening_dir
+    if listening is not None:
+        listening.mkdir(parents=True, exist_ok=True)
+        if any(listening.iterdir()):
+            raise ValueError("Use an empty listening directory for each comparison")
     outcomes = []
     try:
-        for name, profile in settings.items():
+        for variant, (name, profile) in enumerate(settings.items()):
+            profile_rows = []
             os.environ[variable] = str(profile["flow_steps"])
             with benchmark_server() as (port, stages):
                 require_gpu(port)
-                check_stream(request(port, STREAM, item[2], item[3], audio=True))
+                check_stream(request(port, STREAM, inputs[0][2], inputs[0][3], audio=True))
                 for index in range(args.rounds):
-                    row = exercise_request(port, stages, item)
-                    if row["status"] != 200:
-                        raise RuntimeError(f"Streaming TTS flow comparison returned HTTP {row['status']}")
-                    row.update(profile=name, round=index + 1)
-                    outcomes.append(row)
+                    for sample, item in enumerate(inputs, 1):
+                        filename = None
+                        if listening is not None:
+                            label = "AB"[(sample + variant + index) % 2]
+                            filename = listening / f"{sample:02d}-{index + 1:02d}-{label}.wav"
+                        row = exercise_request(port, stages, item, listening_file=filename)
+                        if row["status"] != 200:
+                            raise RuntimeError(f"Streaming TTS flow comparison returned HTTP {row['status']}")
+                        row.update(profile=name, round=index + 1, sample=sample)
+                        profile_rows.append(row)
+                if listening is not None:
+                    for row in profile_rows:
+                        wav = (listening / row["file"]).read_bytes()
+                        recognition = request(port, ASR, upload(wav), MULTIPART)
+                        row["asr_status"] = recognition[0]
+                        row["transcript"] = checked_json(recognition).get("text", "") if recognition[0] == 200 else ""
+            outcomes.extend(profile_rows)
     finally:
         if original is None:
             os.environ.pop(variable, None)
         else:
             os.environ[variable] = original
-    return comparison_report("stream_flow_steps", args, settings, outcomes)
+    report = comparison_report("stream_flow_steps", args, settings, outcomes)
+    report["prompt_lengths"] = list(map(len, prompts))
+    if listening is not None:
+        manifest = [
+            {"sample": sample, "text": text, "pairs": [
+                [f"{sample:02d}-{index + 1:02d}-{label}.wav" for label in "AB"] for index in range(args.rounds)
+            ]}
+            for sample, text in enumerate(prompts, 1)
+        ]
+        key = [
+            {"file": row["file"], "steps": settings[row["profile"]]["flow_steps"],
+             "asr_status": row["asr_status"], "transcript": row["transcript"]}
+            for row in outcomes
+        ]
+        (listening / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (listening / "answer-key.json").write_text(json.dumps(key, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def run(args, port, stages):
@@ -481,7 +530,10 @@ def main():
                         help="Compare WAV synthesis with concurrent ASR, before and after segment checkpoints")
     parser.add_argument("--compare-stream-flow-steps", type=int, nargs=2, metavar=("FIRST", "SECOND"),
                         choices=range(6, 11), help="Compare two acoustic step counts on separately warmed servers")
-    parser.add_argument("--tts-text", help="Speech to synthesize in the selected workload")
+    text_options = parser.add_mutually_exclusive_group()
+    text_options.add_argument("--tts-text", help="Speech to synthesize in the selected workload")
+    text_options.add_argument("--tts-text-file", type=Path, help="UTF-8 input with one flow-comparison prompt per line")
+    parser.add_argument("--listening-dir", type=Path, help="Save blinded A/B WAV files and ASR transcripts for a flow comparison")
     parser.add_argument("--report", type=Path, help="Save results as JSON")
     args = parser.parse_args()
     if args.rounds < 1:
@@ -493,10 +545,22 @@ def main():
         parser.error("Supply a WAV input for the selected workload")
     if args.compare_stream_flow_steps and len(set(args.compare_stream_flow_steps)) != 2:
         parser.error("--compare-stream-flow-steps requires two distinct step counts")
+    if (args.tts_text_file or args.listening_dir) and not args.compare_stream_flow_steps:
+        parser.error("--tts-text-file and --listening-dir require --compare-stream-flow-steps")
     if args.compare_wait_seconds and (len(set(args.compare_wait_seconds)) != 2 or any(
         not math.isfinite(seconds) or seconds <= 0 for seconds in args.compare_wait_seconds
     )):
         parser.error("--compare-wait-seconds requires two distinct, finite positive budgets")
+    args.tts_prompts = []
+    if args.tts_text_file is not None:
+        try:
+            args.tts_prompts = [line.strip() for line in args.tts_text_file.read_text(encoding="utf-8-sig").splitlines()
+                                if line.strip()]
+        except (OSError, UnicodeError) as exc:
+            parser.error(str(exc))
+        if not args.tts_prompts or any(len(text) > 1000 for text in args.tts_prompts):
+            parser.error("--tts-text-file requires at least one non-empty line of at most 1000 characters")
+        args.tts_text = args.tts_prompts[0]
     if args.tts_text is None:
         if args.compare_wav_segmentation:
             args.tts_text = LONG_WAV_TEXT

@@ -10,8 +10,8 @@ from unittest.mock import Mock, patch
 
 from app.telemetry import request_id
 from app.worker import (
-    STREAM_CANCEL, InferenceWorker, ModelFailure, TTSOnCooldown, WorkerHealth, WorkerNotReady,
-    WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, _progress_sender,
+    TTS_CANCEL, InferenceWorker, ModelFailure, TTSOnCooldown, WorkerHealth, WorkerNotReady,
+    WorkerRequestCanceled, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, _progress_sender,
 )
 
 
@@ -19,7 +19,7 @@ def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
     with connection:
         while True:
             operation, arguments, identifier = connection.recv()
-            if operation == STREAM_CANCEL:
+            if operation == TTS_CANCEL:
                 continue
             if operation == "tts" and arguments.get("diagnostic_hang"):
                 for phase, event in (("tts_tokens", "started"), ("tts_flow", "started"),
@@ -34,12 +34,17 @@ def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
                 sleep(60)
             if operation == "exit":
                 os._exit(7)
+            if operation == "tts" and arguments.get("wait_for_cancel"):
+                connection.send(("progress", ("tts_tokens", "started"), None))
+                assert connection.recv() == (TTS_CANCEL, {}, identifier)
+                connection.send(("canceled", None, "ready"))
+                continue
             if operation == "tts_stream":
                 connection.send(("progress", ("tts_tokens", "started"), None))
                 if arguments.get("wait_for_cancel"):
                     if arguments.get("emit_chunk"):
                         connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
-                    assert connection.recv() == (STREAM_CANCEL, {}, identifier)
+                    assert connection.recv() == (TTS_CANCEL, {}, identifier)
                     connection.send(("canceled", None, "ready"))
                     continue
                 connection.send(("chunk", (24000, b"\x01\x00"), "ready"))
@@ -64,6 +69,20 @@ def fake_model_process(connection, boot_log=None, failing_boots=(), cuda=False):
 
 
 class WorkerTests(TestCase):
+    def test_active_wav_waits_for_cancellation_acknowledgement_and_keeps_the_worker(self):
+        runtime = InferenceWorker(startup_seconds=20, execution_seconds=2, target=fake_model_process)
+        self.addCleanup(runtime.close)
+        runtime.start()
+        pid = runtime.call("pid")
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            wav = pool.submit(runtime.call, "tts", include_audio=True, wait_for_cancel=True, stop=stop)
+            stop.set()
+            with self.assertRaises(WorkerRequestCanceled):
+                wav.result(timeout=2)
+        self.assertEqual(runtime.call("asr"), pid)
+        self.assertEqual(runtime.tts_retry_after(), 0)
+
     def test_finished_operation_cannot_send_late_progress_into_next_operation(self):
         connection = Mock()
         send_lock = Lock()

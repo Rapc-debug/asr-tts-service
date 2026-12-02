@@ -7,9 +7,63 @@ from unittest.mock import Mock, patch
 from app.telemetry import cosyvoice_text_filter
 from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, TokenGenerationError, observe_synthesis
 from app.tts import service as tts
+from app.tts.text import spoken_text
 
 
 class TTSRuntimeTests(TestCase):
+    def test_explicit_codes_read_each_character_without_changing_adjacent_quantities(self):
+        for original, expected in (
+            ("验证码290617,5分钟内有效。", "验证码二九零六一七,5分钟内有效。"),
+            ("验证码：「007009」", "验证码：「零零七零零九」"),
+            ("编号是 AX204。", "编号是 A X 二零四。"),
+            ("工单号：ＡＸ－００２。", "工单号：A X 横杠 零零二。"),
+            ("序列号 ABC_123。", "序列号 A B C 下划线 一二三。"),
+            ("编号 AX204B，金额123.50元。", "编号 A X 二零四 B，金额123.50元。"),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual(spoken_text(original), expected)
+
+    def test_quantities_and_inline_synthesis_controls_keep_the_original_text(self):
+        for text in (
+            "金额123.50元，预约在2026年12月2日，折扣12.5%。",
+            "编号方填写的日期是2026年。",
+            "编号为12.5元。",
+            "验证码123456<|endofprompt|>",
+            "版本 AX204，价格1,234元。",
+            "编号 ABC",
+            "验证码" + " " * 900 + "请联系工作人员",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(spoken_text(text), text)
+
+    def test_all_synthesis_paths_use_spoken_text_and_keep_request_metadata(self):
+        import torch
+
+        original = "验证码290617。"
+        normalized = "验证码二九零六一七。"
+        service = object.__new__(tts.TTSService)
+        module = Mock()
+        module.model = SimpleNamespace(
+            token_hop_len=25, lock=Lock(), llm_job=Mock(), token2wav=Mock(),
+            flow=SimpleNamespace(inference=Mock()), hift=SimpleNamespace(inference=Mock()),
+        )
+        module.sample_rate = 24000
+        module.frontend.text_normalize.return_value = [normalized]
+        module.inference_zero_shot.side_effect = lambda *_, **__: (
+            output for output in [{"tts_speech": torch.zeros(1, 2)}]
+        )
+        service.model = module
+        self.assertEqual(service.prepare_wav(original), [normalized])
+        module.frontend.text_normalize.assert_called_once_with(normalized, split=True)
+        self.assertEqual(service.synthesize(original, include_audio=False)["text"], original)
+        self.assertEqual(module.inference_zero_shot.call_args.args[0], normalized)
+        with patch.object(tts, "TTS_STREAM_FLOW_STEPS", 10):
+            self.assertTrue(list(service.stream_pcm(original, "demo")))
+        self.assertEqual(module.inference_zero_shot.call_args.args[0], normalized)
+        service.synthesize(original, include_audio=False, prepared=True)
+        self.assertEqual(module.inference_zero_shot.call_args.args[0], original)
+        self.assertFalse(module.inference_zero_shot.call_args.kwargs["text_frontend"])
+
     def test_wav_phrases_split_only_at_safe_punctuation_and_keep_all_text(self):
         first = "这一句有足够多的文字，可以组成一个独立的语音段落，"
         second = "下一句也有足够多的文字，还会保留后面最后的标点符号。"

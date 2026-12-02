@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import re
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.util import find_spec
@@ -13,7 +13,8 @@ from pathlib import Path
 from time import monotonic, perf_counter
 
 from app.telemetry import cosyvoice_text_filter, measure_stage
-from app.tts.diagnostics import SynthesisCanceled, observe_synthesis, phase
+from app.tts.diagnostics import SynthesisCanceled, check_canceled, observe_synthesis, phase
+from app.tts.text import spoken_text
 
 logger = logging.getLogger("uvicorn.error.service")
 _cosyvoice_spec = find_spec("cosyvoice")
@@ -34,6 +35,20 @@ INITIALIZATION_RETRY_SECONDS = 15
 
 class TTSUnavailable(RuntimeError):
     pass
+
+
+@contextmanager
+def _synthesis_scope(model, progress, *, canceled=None, **options):
+    try:
+        check_canceled(canceled)
+        with observe_synthesis(model, progress, canceled=canceled, **options):
+            yield
+    except SynthesisCanceled:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(model.device)
+        raise
 
 
 def _wav_phrases(text):
@@ -113,7 +128,7 @@ class TTSService:
 
     def prepare_wav(self, text: str, *, progress=None) -> list[str]:
         with phase(progress, "tts_prepare"):
-            normalized = self.model.frontend.text_normalize(text, split=True)
+            normalized = self.model.frontend.text_normalize(spoken_text(text), split=True)
             segments = [phrase for segment in normalized for phrase in _wav_phrases(segment)]
         if not segments:
             raise RuntimeError("CosyVoice2 did not return text segments")
@@ -126,17 +141,14 @@ class TTSService:
         initial_hop = model.token_hop_len
         has_audio = False
         try:
-            if canceled is not None and canceled():
-                raise SynthesisCanceled
             with (
-                observe_synthesis(model, progress, canceled=canceled, stream_flow_steps=TTS_STREAM_FLOW_STEPS),
+                _synthesis_scope(model, progress, canceled=canceled, stream_flow_steps=TTS_STREAM_FLOW_STEPS),
                 closing(self.model.inference_zero_shot(
-                    text, "", "", zero_shot_spk_id=speaker, stream=True,
+                    spoken_text(text), "", "", zero_shot_spk_id=speaker, stream=True,
                 )) as outputs,
             ):
                 for output in outputs:
-                    if canceled is not None and canceled():
-                        raise SynthesisCanceled
+                    check_canceled(canceled)
                     samples = output["tts_speech"]
                     if samples.numel():
                         has_audio = True
@@ -144,10 +156,6 @@ class TTSService:
                             pcm = samples.float().mul(32768).round().clamp(-32768, 32767).to(torch.int16)
                             data = pcm.cpu().numpy().astype("<i2", copy=False).tobytes()
                         yield self.model.sample_rate, data
-        except SynthesisCanceled:
-            if torch.cuda.is_available():
-                torch.cuda.synchronize(model.device)
-            raise
         finally:
             # The pinned CosyVoice2 implementation grows the token hop in-place while streaming.
             model.token_hop_len = initial_hop
@@ -157,20 +165,26 @@ class TTSService:
     def synthesize(
         self, text: str, speaker: str = DEFAULT_SPEAKER, speed: float = 1.0,
         *, include_audio: bool = True, timings: dict[str, float] | None = None, progress=None,
-        deadline: float | None = None, prepared: bool = False,
+        deadline: float | None = None, prepared: bool = False, canceled=None,
     ) -> dict:
         started = perf_counter()
         chunks = []
         has_audio = False
-        with observe_synthesis(self.model.model, progress, deadline=deadline):
-            for output in self.model.inference_zero_shot(
-                text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed, text_frontend=not prepared,
-            ):
+        input_text = text if prepared else spoken_text(text)
+        with (
+            _synthesis_scope(self.model.model, progress, deadline=deadline, canceled=canceled),
+            closing(self.model.inference_zero_shot(
+                input_text, "", "", zero_shot_spk_id=speaker, stream=False, speed=speed, text_frontend=not prepared,
+            )) as outputs,
+        ):
+            for output in outputs:
+                check_canceled(canceled)
                 chunk = output["tts_speech"]
                 if chunk.numel() > 0:
                     has_audio = True
                     if include_audio:
                         chunks.append(chunk)
+            check_canceled(canceled)
         if not has_audio:
             raise RuntimeError("CosyVoice2 did not return audio")
         if timings is not None:

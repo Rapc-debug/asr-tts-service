@@ -14,7 +14,7 @@ from app.telemetry import record_gpu_snapshot, request_id
 
 logger = logging.getLogger("uvicorn.error.service")
 TTS_OPERATIONS = ("tts", "tts_stream", "tts_prepare", "warmup")
-STREAM_CANCEL = "cancel_stream"
+TTS_CANCEL = "cancel_tts"
 
 
 class WorkerUnavailable(RuntimeError):
@@ -37,6 +37,10 @@ class WorkerTimeout(TimeoutError):
 
 class WorkerRequestTimeout(WorkerTimeout):
     """The model reached a safe stop and can serve the next request."""
+
+
+class WorkerRequestCanceled(RuntimeError):
+    """The model acknowledged cancellation and released its request state."""
 
 
 class ModelFailure(RuntimeError):
@@ -71,7 +75,7 @@ def _progress_sender(connection, send_lock):
     return report, close
 
 
-def _stream_cancel_checker(connection, identifier):
+def _tts_cancel_checker(connection, identifier):
     # Token decoding and the acoustic pipeline may both check for cancellation.
     read_lock = Lock()
     canceled = False
@@ -81,8 +85,8 @@ def _stream_cancel_checker(connection, identifier):
         with read_lock:
             if not canceled and connection.poll():
                 operation, _, request = connection.recv()
-                if operation != STREAM_CANCEL or request != identifier:
-                    raise RuntimeError("Unexpected stream control message")
+                if operation != TTS_CANCEL or request != identifier:
+                    raise RuntimeError("Unexpected synthesis control message")
                 canceled = True
             return canceled
 
@@ -94,7 +98,7 @@ def serve_models(connection):
     import torch
 
     from app.asr.service import get_asr_service
-    from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded
+    from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, check_canceled
     from app.tts.service import TTSUnavailable, get_tts_service, tts_status
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -105,12 +109,16 @@ def serve_models(connection):
                 operation, arguments, identifier = connection.recv()
             except EOFError:
                 return
-            if operation == STREAM_CANCEL:
+            if operation == TTS_CANCEL:
                 # A stop can arrive just after the final audio was generated.
                 continue
             token = request_id.set(identifier)
             progress, close_progress = _progress_sender(connection, send_lock) if operation in TTS_OPERATIONS else (None, None)
             try:
+                canceled = None
+                if operation in ("tts_prepare", "tts_stream") or (operation == "tts" and arguments.get("include_audio")):
+                    canceled = _tts_cancel_checker(connection, identifier)
+                    check_canceled(canceled)
                 if operation == "boot":
                     asr = get_asr_service()
                     result = {"cuda_available": torch.cuda.is_available(), "diarization": asr.diarization}
@@ -118,17 +126,15 @@ def serve_models(connection):
                     result = get_asr_service().recognize(**arguments)
                 elif operation == "tts_prepare":
                     result = get_tts_service(progress=progress).prepare_wav(**arguments, progress=progress)
+                    check_canceled(canceled)
                 elif operation == "tts":
                     started = perf_counter()
                     model = get_tts_service(progress=progress)
                     timings = {"tts_model_ready": (perf_counter() - started) * 1000}
-                    result = model.synthesize(**arguments, timings=timings, progress=progress)
+                    result = model.synthesize(**arguments, timings=timings, progress=progress, canceled=canceled)
                     result["_worker_ms"] = (perf_counter() - started) * 1000
                     result["_timings"] = timings
                 elif operation == "tts_stream":
-                    canceled = _stream_cancel_checker(connection, identifier)
-                    if canceled():
-                        raise SynthesisCanceled
                     with closing(get_tts_service(progress=progress).stream_pcm(
                         **arguments, progress=progress, canceled=canceled,
                     )) as chunks:
@@ -304,7 +310,7 @@ class InferenceWorker:
                 while not stopped.is_set():
                     if stop is not None:
                         if not cancel_sent and stop.is_set():
-                            connection.send((STREAM_CANCEL, {}, identifier))
+                            connection.send((TTS_CANCEL, {}, identifier))
                             cancel_sent = True
                         if not connection.poll(0.05):
                             continue
@@ -374,8 +380,11 @@ class InferenceWorker:
         finally:
             stopped.set()
 
-    def call(self, operation: str, *, deadline: float | None = None, reset_tts_timeouts: bool = True, **arguments):
-        result, = self._execute(operation, arguments, deadline=deadline, reset_tts_timeouts=reset_tts_timeouts)
+    def call(self, operation: str, *, deadline: float | None = None, reset_tts_timeouts: bool = True,
+             stop: Event | None = None, **arguments):
+        result, = self._execute(
+            operation, arguments, deadline=deadline, reset_tts_timeouts=reset_tts_timeouts, stop=stop,
+        )
         return result
 
     def stream(self, *, stop: Event | None = None, **arguments):
@@ -429,8 +438,12 @@ class InferenceWorker:
                             discarded = True
             if status == "ok" and is_tts and operation != "tts_prepare" and reset_tts_timeouts:
                 self._reset_tts_timeouts()
-            if discarded or status == "canceled":
+            if discarded:
                 return
+            if status == "canceled":
+                if operation == "tts_stream":
+                    return
+                raise WorkerRequestCanceled("TTS stopped after the client disconnected")
             if status == "deadline":
                 raise WorkerRequestTimeout("TTS stopped before the execution deadline")
             if status == "unavailable":

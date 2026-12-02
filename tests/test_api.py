@@ -24,7 +24,8 @@ from app.main import app
 from app.telemetry import RequestTelemetry
 from app.tts import service as tts
 from app.worker import (
-    InferenceWorker, ModelFailure, WorkerHealth, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable,
+    InferenceWorker, ModelFailure, WorkerHealth, WorkerRequestCanceled, WorkerRequestTimeout, WorkerTimeout,
+    WorkerUnavailable,
 )
 
 
@@ -341,9 +342,10 @@ class TTSTests(TestCase):
             if operation == "tts_prepare":
                 return ["第一段。", "第二段。"]
             self.assertEqual(arguments["text"], "第一段。")
+            self.assertIs(arguments["stop"], disconnected)
             first_started.set()
             self.assertTrue(disconnected.wait(2))
-            return {"audio": b"first segment"}
+            raise WorkerRequestCanceled
 
         async def receive():
             while not first_started.is_set():
@@ -727,7 +729,9 @@ class TTSTests(TestCase):
         service.model.model = SimpleNamespace(lock=Lock(), llm_job=noop, token2wav=noop,
                                              flow=SimpleNamespace(inference=noop),
                                              hift=SimpleNamespace(inference=noop))
-        service.model.inference_zero_shot.return_value = [{"tts_speech": torch.zeros(1, 2)}]
+        service.model.inference_zero_shot.side_effect = lambda *_, **__: (
+            item for item in [{"tts_speech": torch.zeros(1, 2)}]
+        )
         with patch("torchaudio.save") as save:
             self.assertNotIn("audio", service.synthesize("test", include_audio=False))
             save.assert_not_called()

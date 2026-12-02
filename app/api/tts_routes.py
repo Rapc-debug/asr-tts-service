@@ -23,7 +23,9 @@ from app.telemetry import measure_stage, record_duration, record_stage
 from app.tts.service import (
     COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, TTS_WAV_SEGMENTED, WAV_SEGMENT_MIN_CHARS, speaker_references,
 )
-from app.worker import ModelFailure, TTSOnCooldown, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, worker
+from app.worker import (
+    ModelFailure, TTSOnCooldown, WorkerRequestCanceled, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, worker,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/tts", tags=["TTS"])
@@ -96,6 +98,8 @@ def _validate_request(request: TTSRequest) -> tuple[str, str]:
 def _tts_errors():
     try:
         yield
+    except WorkerRequestCanceled as exc:
+        raise HTTPException(status_code=499, detail="客户端已断开") from exc
     except WorkerRequestTimeout as exc:
         raise HTTPException(status_code=504, detail="语音合成超时，请缩短文本后重试") from exc
     except WorkerTimeout as exc:
@@ -160,7 +164,7 @@ def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None 
             with inference_slot(kind="tts", resumable=True, stop=stop) as checkpoint:
                 _check_wav_client(stop)
                 deadline = monotonic() + worker.execution_seconds
-                segments = worker.call("tts_prepare", text=text, deadline=deadline)
+                segments = worker.call("tts_prepare", text=text, deadline=deadline, stop=stop)
                 for index, segment in enumerate(segments):
                     _check_wav_client(stop)
                     if index and not checkpoint(deadline):
@@ -168,14 +172,14 @@ def _synthesize(request: TTSRequest, *, include_audio: bool, stop: Event | None 
                         raise WorkerRequestTimeout("WAV expired while waiting to resume")
                     _check_wav_client(stop)
                     parts.append(_call_synthesis(
-                        **{**arguments, "text": segment}, prepared=True, deadline=deadline,
+                        **{**arguments, "text": segment}, prepared=True, deadline=deadline, stop=stop,
                         reset_tts_timeouts=index == len(segments) - 1,
                     )["audio"])
             _check_wav_client(stop)
             return {"audio": _join_wav(parts)}
         with inference_slot(kind="tts", stop=stop):
             _check_wav_client(stop)
-            return _call_synthesis(**arguments)
+            return _call_synthesis(**arguments, stop=stop)
 
 
 def _stream_pcm(text: str, speaker: str, *, disconnected: Event | None = None):

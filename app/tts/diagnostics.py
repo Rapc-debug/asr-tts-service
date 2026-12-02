@@ -53,9 +53,13 @@ def _set_stream_flow_steps(original, steps):
     return decode
 
 
-def _check_stop(deadline, canceled):
+def check_canceled(canceled):
     if canceled is not None and canceled():
         raise SynthesisCanceled
+
+
+def _check_stop(deadline, canceled):
+    check_canceled(canceled)
     if deadline is not None and monotonic() >= deadline:
         raise SynthesisDeadlineExceeded
 
