@@ -7,19 +7,22 @@ from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
-from functools import partial
-from queue import SimpleQueue
+from heapq import heappop, heappush
+from itertools import count
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic
 from typing import Callable
 from uuid import uuid4
 
 from fastapi import HTTPException
 
+from app.asr.spool import Recording, UploadSpool, default_spool
 from app.inference import ASR_JOB_WAIT_SECONDS
 
 logger = logging.getLogger("uvicorn.error.service")
+CLEANUP_SHUTDOWN_SECONDS = 1.0
+Audio = TemporaryDirectory | Recording
 
 
 def _expired():
@@ -29,11 +32,11 @@ def _expired():
 @dataclass(eq=False)
 class Job:
     identifier: str
-    directory: TemporaryDirectory | None
+    directory: Audio | None
     run: Callable[["Job"], dict]
     context: Context
     deadline: float
-    _cleanup_queue: SimpleQueue
+    _schedule_cleanup: Callable
     status: str = "queued"
     result: dict | None = None
     error: dict | None = None
@@ -44,7 +47,7 @@ class Job:
     def release_audio(self):
         """Called by the owner after decoding, or when the job cannot run."""
         if self.directory is not None:
-            self._cleanup_queue.put((self.identifier, self.directory))
+            self._schedule_cleanup(self.identifier, self.directory)
             self.directory = None
 
     def check_waiting(self):
@@ -68,8 +71,29 @@ class Job:
             return True
 
 
+@dataclass(eq=False)
+class JobReservation:
+    """One upload, owned by the request until enqueue transfers it to the worker."""
+
+    owner: "ASRJobs"
+    identifier: str
+    recording: Recording | None = None
+
+    def stage(self, check_waiting=None):
+        self.recording = self.owner.spool.create(check_waiting)
+        return self.recording
+
+    def enqueue(self, audio, run):
+        identifier = self.owner._enqueue(self.identifier, audio, run)
+        self.recording = None
+        return identifier
+
+    __call__ = enqueue
+
+
 class ASRJobs:
-    def __init__(self, max_pending: int, max_results: int, result_ttl: float, *, wait_seconds=ASR_JOB_WAIT_SECONDS):
+    def __init__(self, max_pending: int, max_results: int, result_ttl: float, *, wait_seconds=ASR_JOB_WAIT_SECONDS,
+                 spool_root=None):
         if min(max_pending, max_results) < 1 or not math.isfinite(result_ttl) or result_ttl <= 0:
             raise ValueError("ASR job limits must be finite and positive")
         if not math.isfinite(wait_seconds) or wait_seconds < 0:
@@ -88,17 +112,33 @@ class ASRJobs:
         self._finished = OrderedDict()
         self._pending = 0
         self._reservations: set[str] = set()
-        self._cleanup_queue = SimpleQueue()
+        self.spool = UploadSpool(spool_root if spool_root is not None else default_spool())
+        self._cleanup_queue = []
+        self._cleanup_sequence = count()
+        self._cleanup_deadline = None
         self._cleaner = None
-        self._owned_directories = 0
+        self._owned = set()
+
+    @staticmethod
+    def _audio_key(directory):
+        return directory.path if isinstance(directory, Recording) else id(directory)
 
     def start(self):
         with self._lifecycle, self._ready:
             if self._started:
                 return
+            recovered = self.spool.recover(self._owned)
+            for recording in recovered:
+                self._owned.add(recording.path)
+                self._schedule_cleanup(recording.path.stem, recording)
+            if recovered:
+                logger.info("Recovered %d ASR upload(s) for cleanup", len(recovered))
             self._started = True
-            self._cleaner = Thread(target=self._clean_audio, name="asr-audio-cleanup", daemon=True)
-            self._cleaner.start()
+            self._cleanup_deadline = None
+            if self._cleaner is None:
+                self._cleaner = Thread(target=self._clean_audio, name="asr-audio-cleanup", daemon=True)
+                self._cleaner.start()
+            self._ready.notify_all()
             self._threads = (
                 Thread(target=self._work, name="asr-job", daemon=True),
                 Thread(target=self._expire, name="asr-job-expiry", daemon=True),
@@ -118,33 +158,43 @@ class ASRJobs:
         """Hold one job slot while the caller stages the upload outside the queue lock."""
         with self._ready:
             reserved = len(self._reservations)
-            if (not self._started or self._pending + reserved >= self.max_pending
-                    or self._owned_directories + reserved >= 2 * self.max_pending):
+            self._check_audio_capacity()
+            if self._pending + reserved >= self.max_pending:
                 raise HTTPException(503, "转写任务队列不可用或已满", headers={"Retry-After": "1"})
-            identifier = uuid4().hex
-            self._reservations.add(identifier)
+            slot = JobReservation(self, uuid4().hex)
+            self._reservations.add(slot.identifier)
         try:
-            yield partial(self._enqueue, identifier)
+            yield slot
         finally:
             with self._ready:
-                self._reservations.discard(identifier)
+                self._reservations.discard(slot.identifier)
+                self._owned.discard(slot.identifier)
+                if slot.recording is not None:
+                    self._owned.add(slot.recording.path)
+                self._ready.notify_all()
+            if slot.recording is not None:
+                self._remove_audio(slot.identifier, slot.recording)
 
-    def _enqueue(self, identifier: str, directory: TemporaryDirectory, run: Callable[[Job], dict]) -> str:
+    def _check_audio_capacity(self):
+        if not self._started or len(self._owned) + len(self._reservations) >= 2 * self.max_pending:
+            raise HTTPException(503, "录音暂存不可用或已满", headers={"Retry-After": "1"})
+
+    def _enqueue(self, identifier: str, directory: Audio, run: Callable[[Job], dict]) -> str:
         with self._ready:
             if identifier not in self._reservations:
                 raise HTTPException(503, "转写任务名额已失效", headers={"Retry-After": "1"})
-            job = Job(identifier, directory, run, copy_context(), monotonic() + self.wait_seconds, self._cleanup_queue)
+            job = Job(identifier, directory, run, copy_context(), monotonic() + self.wait_seconds, self._schedule_cleanup)
             self._reservations.remove(identifier)
             self._jobs[identifier] = job
             self._queued.append(job)
             self._pending += 1
-            self._owned_directories += 1
+            self._owned.add(self._audio_key(directory))
             self._ready.notify_all()
             return identifier
 
-    def submit(self, directory: TemporaryDirectory, run: Callable[[Job], dict]) -> str:
-        with self.reserve() as enqueue:
-            return enqueue(directory, run)
+    def submit(self, directory: Audio, run: Callable[[Job], dict]) -> str:
+        with self.reserve() as slot:
+            return slot.enqueue(directory, run)
 
     def _finish(self, job, status, *, result=None, error=None):
         job.status, job.result, job.error = status, result, error
@@ -221,25 +271,62 @@ class ASRJobs:
                     self._finish(job, "succeeded" if error is None else "failed", result=result, error=error)
                 job.release_audio()
 
-    def _clean_audio(self):
-        while (item := self._cleanup_queue.get()) is not None:
-            self._remove_audio(*item)
-
-    def _remove_audio(self, identifier, directory):
+    @contextmanager
+    def decoder_input(self, check_waiting=None):
+        slot = object()
+        with self._ready:
+            self._check_audio_capacity()
+            self._owned.add(slot)
+        recording = None
         try:
-            try:
-                directory.cleanup()
-            except OSError:
-                # A just-closed decoder file can still be locked briefly on Windows.
-                sleep(0.05)
-                directory.cleanup()
-        except OSError:
-            logger.exception("Could not remove temporary audio for ASR job %s", identifier)
+            recording = self.spool.create(check_waiting)
+            yield recording.path
         finally:
             with self._ready:
-                self._owned_directories -= 1
-                if not self._started:
-                    self._ready.notify_all()
+                self._owned.remove(slot)
+                if recording is not None:
+                    self._owned.add(recording.path)
+                self._ready.notify_all()
+            if recording is not None:
+                self._remove_audio(recording.path.stem, recording)
+
+    def _schedule_cleanup(self, identifier, directory, attempt=0):
+        delay = min(30.0, 0.05 * 2 ** min(attempt - 1, 10)) if attempt else 0.0
+        with self._ready:
+            heappush(self._cleanup_queue, (monotonic() + delay, next(self._cleanup_sequence),
+                                           identifier, directory, attempt))
+            self._ready.notify_all()
+
+    def _clean_audio(self):
+        while True:
+            with self._ready:
+                now = monotonic()
+                deadline = self._cleanup_deadline
+                if deadline is not None and (now >= deadline or not self._owned):
+                    self._cleaner = None
+                    return
+                if self._cleanup_queue and self._cleanup_queue[0][0] <= now:
+                    _, _, identifier, directory, attempt = heappop(self._cleanup_queue)
+                else:
+                    wake = self._cleanup_queue[0][0] if self._cleanup_queue else None
+                    if deadline is not None:
+                        wake = deadline if wake is None else min(deadline, wake)
+                    self._ready.wait(None if wake is None else max(0, wake - now))
+                    continue
+            self._remove_audio(identifier, directory, attempt)
+
+    def _remove_audio(self, identifier, directory, attempt=0):
+        try:
+            directory.cleanup()
+        except OSError as exc:
+            if attempt == 0 or attempt == 10:
+                logger.warning("ASR audio cleanup delayed job=%s attempt=%d error=%s",
+                               identifier, attempt + 1, type(exc).__name__)
+            self._schedule_cleanup(identifier, directory, attempt + 1)
+        else:
+            with self._ready:
+                self._owned.remove(self._audio_key(directory))
+                self._ready.notify_all()
 
     def _get(self, identifier):
         self._prune(monotonic())
@@ -281,6 +368,9 @@ class ASRJobs:
     def _close(self):
         with self._ready:
             self._started = False
+            # In-flight uploads still consume storage but cannot enqueue into
+            # the next worker generation. Their request releases the disk slot.
+            self._owned.update(self._reservations)
             self._reservations.clear()
             if self._active is not None:
                 self._active.stop_waiting()
@@ -294,13 +384,14 @@ class ASRJobs:
             self._jobs.clear()
             self._finished.clear()
             self._pending = 0
-            if self._cleaner is not None:
-                self._cleanup_queue.put(None)
-        if self._cleaner is not None:
-            self._cleaner.join()
-            self._cleaner = None
+            cleaner = self._cleaner
+            self._cleanup_deadline = monotonic() + CLEANUP_SHUTDOWN_SECONDS
+            self._ready.notify_all()
+        if cleaner is not None:
+            cleaner.join(CLEANUP_SHUTDOWN_SECONDS)
         with self._ready:
-            self._ready.wait_for(lambda: self._owned_directories == 0)
+            if self._owned:
+                logger.warning("ASR shutdown with %d outstanding recording(s)", len(self._owned))
 
 
 asr_jobs = ASRJobs(

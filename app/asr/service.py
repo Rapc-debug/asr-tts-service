@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any
 import numpy as np
 import torch
 from funasr import AutoModel
+from app.asr.dictionary import punctuation_options
 
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 ASR_MODEL_PATH = os.getenv(
@@ -63,6 +64,7 @@ class ASRService:
             device=self.device,
             disable_update=True,
             disable_pbar=True,
+            **punctuation_options(Path(PUNC_MODEL_PATH)),
         )
         print("[ASR] 模型加载完成.", flush=True)
 

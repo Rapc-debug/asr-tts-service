@@ -37,7 +37,10 @@ INITIALIZATION_RETRY_SECONDS = 15
 
 
 class TTSUnavailable(RuntimeError):
-    pass
+    def __init__(self, message, *, retry_at=0.0, attempted=False):
+        super().__init__(message)
+        self.retry_at = retry_at
+        self.attempted = attempted
 
 
 @contextmanager
@@ -76,8 +79,19 @@ class SpeakerReference:
     text: str
 
 
-@lru_cache(maxsize=1)
 def speaker_references() -> dict[str, SpeakerReference]:
+    references = _cached_speaker_references()
+    if not references:
+        _cached_speaker_references.cache_clear()
+    return references
+
+
+def invalidate_speaker_references():
+    _cached_speaker_references.cache_clear()
+
+
+@lru_cache(maxsize=1)
+def _cached_speaker_references() -> dict[str, SpeakerReference]:
     configured = os.getenv("TTS_SPEAKERS_FILE")
     if not configured:
         if _cosyvoice_spec is None or not _cosyvoice_spec.origin:
@@ -115,9 +129,10 @@ def _store_cuda_projections(model):
     import torch
     from cosyvoice.llm.llm import Qwen2Encoder
     from transformers import Qwen2ForCausalLM
+    from app.tts.loader import CheckpointEncoder
 
     encoder = getattr(model.llm, "llm", None)
-    if type(encoder) is Qwen2Encoder and type(encoder.model) is Qwen2ForCausalLM:
+    if type(encoder) in (Qwen2Encoder, CheckpointEncoder) and type(encoder.model) is Qwen2ForCausalLM:
         for module in encoder.model.model.layers.modules():
             if type(module) is torch.nn.Linear and module.weight.dtype == torch.float32:
                 module.half()
@@ -126,17 +141,14 @@ def _store_cuda_projections(model):
 
 class TTSService:
     def __init__(self):
-        import torch
-
         logging.getLogger().addFilter(cosyvoice_text_filter)
-        from cosyvoice.cli.cosyvoice import CosyVoice2
-
         if not (TTS_MODEL_PATH / "cosyvoice2.yaml").is_file():
             raise FileNotFoundError(f"CosyVoice2 模型配置不存在: {TTS_MODEL_PATH}")
         references = speaker_references()
         if not references:
             raise ValueError("尚未配置可用音色")
-        self.model = CosyVoice2(str(TTS_MODEL_PATH), fp16=torch.cuda.is_available())
+        from app.tts.loader import load_model
+        self.model = load_model(TTS_MODEL_PATH)
         if TTS_COMPACT_PROJECTIONS:
             _store_cuda_projections(self.model.model)
         for speaker, reference in references.items():
@@ -251,8 +263,10 @@ def get_tts_service(*, warm_up: bool = False, progress=None) -> TTSService:
     global _tts_service, _status, _retry_at
     if _tts_service is not None:
         return _tts_service
-    if not COSYVOICE_AVAILABLE or monotonic() < _retry_at:
+    if not COSYVOICE_AVAILABLE:
         raise TTSUnavailable("CosyVoice2 is unavailable")
+    if monotonic() < _retry_at:
+        raise TTSUnavailable("TTS initialization is cooling down", retry_at=_retry_at)
 
     _status = "loading"
     try:
@@ -262,10 +276,11 @@ def get_tts_service(*, warm_up: bool = False, progress=None) -> TTSService:
             with measure_stage("tts_warmup"), phase(progress, "tts_warmup"):
                 service.warm_up(progress=progress)
     except Exception as exc:
+        invalidate_speaker_references()
         _retry_at = monotonic() + INITIALIZATION_RETRY_SECONDS
         _status = "failed"
         logger.error("TTS initialization failed: %s", type(exc).__name__)
-        raise TTSUnavailable("CosyVoice2 could not be initialized") from exc
+        raise TTSUnavailable("CosyVoice2 could not be initialized", retry_at=_retry_at, attempted=True) from exc
 
     _tts_service = service
     _status = "ready"

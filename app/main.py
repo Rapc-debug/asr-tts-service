@@ -26,14 +26,15 @@ ASR_ONLY = os.getenv("ASR_ONLY", "0").strip().lower() in {"1", "true", "on", "ye
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        await run_in_threadpool(worker.start)
-        if not ASR_ONLY and TTS_PRELOAD and COSYVOICE_AVAILABLE:
+        preload = not ASR_ONLY and TTS_PRELOAD and COSYVOICE_AVAILABLE
+        await run_in_threadpool(worker.start, preload_on_recovery=preload)
+        if preload:
             try:
                 await run_in_threadpool(worker.call, "warmup")
             except (ModelFailure, WorkerTimeout, WorkerUnavailable):
                 # Optional warmup failures do not abort API startup.
                 pass
-        asr_jobs.start()
+        await run_in_threadpool(asr_jobs.start)
         yield
     finally:
         try:

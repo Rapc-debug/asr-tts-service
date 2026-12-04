@@ -26,7 +26,8 @@ from app.tts.service import (
     COSYVOICE_AVAILABLE, DEFAULT_SPEAKER, TTS_WAV_SEGMENTED, WAV_SEGMENT_MIN_CHARS, speaker_references,
 )
 from app.worker import (
-    ModelFailure, TTSOnCooldown, WorkerRequestCanceled, WorkerRequestTimeout, WorkerTimeout, WorkerUnavailable, worker,
+    ModelFailure, TTSInitializationUnavailable, TTSOnCooldown, WorkerRequestCanceled, WorkerRequestTimeout,
+    WorkerTimeout, WorkerUnavailable, worker,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,11 @@ def _cooldown_response(retry_after: int):
     )
 
 
+def _initialization_unavailable(retry_at):
+    return HTTPException(status_code=503, detail="TTS 模型初始化未就绪",
+                         headers={"Retry-After": str(max(1, math.ceil(retry_at - monotonic())))})
+
+
 def _validate_request(request: TTSRequest) -> tuple[str, str]:
     if not COSYVOICE_AVAILABLE:
         raise HTTPException(status_code=503, detail="CosyVoice2 依赖未安装")
@@ -85,6 +91,9 @@ def _validate_request(request: TTSRequest) -> tuple[str, str]:
     retry_after = worker.tts_retry_after()
     if retry_after:
         raise _cooldown_response(retry_after)
+    model = worker.health()
+    if model.tts == "failed" and model.initialization_retry_at > monotonic():
+        raise _initialization_unavailable(model.initialization_retry_at)
 
     references = _references()
     if not references:
@@ -108,6 +117,8 @@ def _tts_errors():
         raise HTTPException(status_code=504, detail="语音合成超时，推理进程正在恢复") from exc
     except TTSOnCooldown as exc:
         raise _cooldown_response(exc.retry_after) from exc
+    except TTSInitializationUnavailable as exc:
+        raise _initialization_unavailable(exc.retry_at) from exc
     except WorkerUnavailable as exc:
         raise HTTPException(status_code=503, detail="TTS 模型或推理进程未就绪", headers={"Retry-After": "1"}) from exc
     except ModelFailure as exc:
@@ -361,4 +372,8 @@ def readiness():
         if retry_after:
             status = "cooldown"
             headers = {"Retry-After": str(retry_after)}
+        elif status == "failed":
+            remaining = math.ceil(model.initialization_retry_at - monotonic())
+            if remaining > 0:
+                headers = {"Retry-After": str(remaining)}
     return JSONResponse({"status": status}, status_code=200 if status == "ready" else 503, headers=headers)

@@ -96,6 +96,8 @@ curl -X POST http://localhost:8081/api/v1/tts/synthesize/audio \
 
 同步上传符合上述 PCM 规格的裸音频或常规 WAV 时，服务直接读取上传缓冲区。需要 FFmpeg 转换的同步上传和需要在请求结束后继续运行的异步任务会另存临时录音。
 
+裸 PCM16 的末尾必须是完整的双字节采样。收到奇数字节时，同步请求返回 HTTP `400`，已受理的异步任务以 `failed` 结束并记录错误码 `400`。标准 PCM16 WAV 的音频块前后可以带有 `LIST/INFO` 和 `JUNK` 块，服务校验块长度与对齐后直接读取音频。
+
 普通转写默认启用分句和时间戳。将 `ASR_ENABLE_DIARIZATION` 设为 `1` 后重启服务，可在分句结果中获得录音内的说话人编号 `spk`。编号由模型逐条录音估计，同一个人在短片段拼接的录音中可能被分配到不同编号。
 
 开启说话人分离后，如已知录音有两名说话人，可在上传接口或路径识别接口的查询参数中传入 `speaker_count=2`。允许值为 1–15。省略时由模型估计人数。
@@ -126,7 +128,7 @@ curl -F "file=@speech.wav" "http://127.0.0.1:8081/api/v1/asr/recognize?speaker_c
 
 #### POST /api/v1/asr/jobs
 
-异步提交录音转写。上传格式、大小、时长和 `speaker_count` 与同步接口相同。请求返回 HTTP `202`、`job_id` 和 `Location` 响应头。
+异步提交录音转写。上传格式、大小、时长和 `speaker_count` 与同步接口相同。短语音交互与 TTS 并发时，能接受轮询的长录音可直接提交到此接口，避免占用同步推理的排队名额。请求返回 HTTP `202`、`job_id` 和 `Location` 响应头。
 
 ```bash
 curl -i -F "file=@speech.wav" http://127.0.0.1:8081/api/v1/asr/jobs
@@ -141,7 +143,11 @@ curl "http://127.0.0.1:8081/api/v1/asr/jobs/<job_id>"
 
 已接收的任务会在等待预算内等模型子进程恢复，再开始推理。默认预算是从受理到开始模型推理的 300 秒，包含后台排队、解码和等待 GPU。在期限内未开始推理的任务标为 `failed`，`error.status_code` 为 `408`，并释放后台队列名额。已进入推理的任务使用单独的推理时限。
 
-后台任务解码成功后即把临时录音交给独立线程删除，随后用内存中的采样等待推理。清理慢时，过期检查和结果查询仍继续。已预留、使用中和等待清理的任务录音目录合计最多为任务名额的两倍（默认 16 个）；达到上限时，新提交返回 `503` 和 `Retry-After: 1`。服务正常关闭时会等待已接管的清理操作结束。
+后台任务解码成功后即把临时录音交给独立线程删除，用内存中的采样等待推理。异步任务和需要 FFmpeg 解码的同步上传共用暂存容量。每个服务进程的预留、使用中和待清理录音合计达到任务名额的两倍（默认 16 份）时，需要暂存的新请求返回 `503` 和 `Retry-After: 1`。可直接解码的同步 WAV 和 PCM 仍可处理。
+
+临时录音被其他程序占用时，服务会保留其容量名额并退避重试，单次重试间隔最长 30 秒。任务状态和转写结果可正常查询。任务工作线程停止后，关停流程最多再等 1 秒清理录音。下次使用同一暂存目录启动时，服务会回收遗留的完整或部分上传，并跳过其他服务进程仍在使用的录音。
+
+多个实例共用暂存目录时，启动扫描最多等待目录锁 10 秒，超时会报告启动失败。上传最多等待目录锁 0.5 秒，期间会检查客户端断开，等待超时返回 HTTP `503` 和 `Retry-After: 1`。
 
 #### DELETE /api/v1/asr/jobs/{job_id}
 
@@ -233,6 +239,10 @@ Python 客户端 `app.duplex_client.speak` 接收大模型的异步文本迭代�
 
 WebSocket 连上后，客户端最多等待 `ready_timeout` 秒接收 `ready`（默认 10 秒）。超时会结束连接，并关闭支持 `aclose()` 的上游文本迭代器。
 
+发出 `end` 后，客户端每次最多等待 `audio_idle_timeout` 秒接收下一块 PCM 或 `done`（默认 150 秒）。每块 PCM 都会重新计时，播放回调和设备排空的耗时单独计算。超时会触发 `TimeoutError` 并调用已配置的 `stop_playback`。
+
+模型读完全部输入并生成音频后，服务端才发送 `done`。如果输入仍在产生时对端提前返回 `done`，客户端会报告本轮合成不完整，关闭上游文本流并调用已配置的 `stop_playback`。
+
 ```python
 import asyncio
 from contextlib import suppress
@@ -314,6 +324,14 @@ $env:INFERENCE_MEDIUM_ASR_WAIT_SECONDS = "12"
 
 默认首次合成时加载 TTS。对首次响应有要求时，可在启动前将 `TTS_PRELOAD` 设为 `1`，把模型加载和一次短句合成提前到服务启动阶段。TTS 初始化失败时，ASR 仍可使用。再次尝试加载前至少间隔 15 秒。
 
+启用预热时，如果 TTS 初始化失败但模型子进程仍然健康，服务会等推理槽空闲后在同一子进程内最多再尝试两次。每次加载失败后至少间隔 15 秒。前台请求先尝试且失败时，后台按新的冷却截止时间等待，只有后台真正执行加载才占用它的重试次数。初始化冷却期间，就绪探针和合成请求返回 503，`Retry-After` 表示距离下次允许加载的剩余秒数。次数耗尽后探针继续报告 `failed`，修正故障后可通过合成请求再次加载。未启用预热时，仍由合成请求触发加载。
+
+启用预热后，模型子进程意外退出时先恢复 ASR，再等冷却结束、推理槽空闲且队列为空时预热 TTS。仅轮询 TTS 就绪接口的客户端也能等到模型就绪。如果请求先到，首次合成会直接加载 TTS。预热开始后会占用单 GPU 推理槽，期间到达的请求按现有规则排队。如果预热本身导致进程超时或退出，服务会恢复 ASR，并留待下一次合成请求加载 TTS。
+
+在 CUDA 上使用随项目适配的原版 CosyVoice2-0.5B 配置时，服务从 Qwen 配置构建网络，直接加载最终推理权重，跳过基础权重的重复读取和训练用判别器的构建。LLM、Flow 和声码器均由 CosyVoice 加载并严格校验参数键和形状。可按请求 ID 查看 `tts_model_config`、`tts_frontend_load` 和 `tts_checkpoint_load` 三段耗时。CPU 和自定义 YAML 配置沿用 CosyVoice 原有加载方式。
+
+默认 CTTransformer 标点模型首次启动时会为 Jieba 用户词典计算词频并写入本地缓存，这次启动需要额外时间。之后启动或恢复时复用词频。用户词典、基础词典、Jieba 或 Python 缓存版本变化后会重新生成，缓存校验失败时也会重建。缓存目录不可写时使用原始词典。
+
 默认情况下，TTS 在 5 分钟内连续两次超过硬截止，就会暂停接收 TTS 请求。模型恢复成功后开始计算 120 秒冷却。状态保存在 API 进程中，模型子进程重建后仍有效。冷却期间 TTS 请求直接返回 503 和 `Retry-After`，ASR 可继续使用。一次成功合成会清除超时计数。
 
 `GET /api/v1/tts/ready` 在 TTS 就绪时返回 HTTP 200 和 `{"status":"ready"}`。依赖缺失、尚未加载、正在加载、初始化失败、进程恢复或冷却时返回 HTTP 503，并提供对应状态 `disabled`、`cold`、`loading`、`failed`、`recovering` 或 `cooldown`。就绪检查不加载模型，也不占推理槽。
@@ -335,6 +353,7 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | ASR_MODEL_PATH | `models/` 下的识别模型 | 识别模型目录 |
 | VAD_MODEL_PATH | `models/` 下的 VAD 模型 | 语音活动检测模型目录 |
 | PUNC_MODEL_PATH | `models/` 下的标点模型 | 标点模型目录 |
+| ASR_DICTIONARY_CACHE_DIR | `~/.cache/asr-tts-service/jieba` | 标点模型的 Jieba 词频缓存，使用服务账户可写的持久目录可在重启后复用 |
 | SPK_MODEL_PATH | `models/` 下的 CAM++ 模型 | 说话人分段模型目录 |
 | ASR_DEVICE | 有 CUDA 时为 `cuda:0`，否则为 `cpu` | ASR 运行设备 |
 | ASR_ONLY | 0 | 设为 1 时仅注册 ASR 和服务状态路由，并跳过 TTS 预热 |
@@ -345,12 +364,13 @@ TTS 预热、整段合成和流式合成都会记录 `tts_progress`，其中 `ph
 | ASR_PREPROCESS_SLOTS | 2 | 文件复制和音频解码的并发上限 |
 | ASR_PREPROCESS_WAIT_SECONDS | 0.5 | 同步请求等待预处理槽的最长时间（秒） |
 | ASR_MAX_PENDING_JOBS | 8 | 保存录音、等待及执行中的异步任务总数上限 |
+| ASR_JOB_SPOOL_DIR | 系统临时目录下的服务专用子目录 | 本地录音暂存目录，需支持操作系统文件锁。Linux 下由服务用户独占读写（权限 0700），Windows 下使用服务账户的私有目录 |
 | ASR_MAX_JOB_RESULTS | 64 | 保留的已完成或失败任务数上限 |
 | ASR_JOB_RESULT_TTL_SECONDS | 900 | 任务结果保留时间（秒） |
 | ASR_JOB_WAIT_SECONDS | 300 | 从异步任务受理到开始模型推理的最长时间（秒） |
 | TTS_MODEL_PATH | 项目下的 `models/CosyVoice2-0.5B` | TTS 模型目录 |
 | TTS_SPEAKERS_FILE | 空 | 音色配置 JSON 文件 |
-| TTS_PRELOAD | 0 | 设为 1 后启动时加载并预热 TTS |
+| TTS_PRELOAD | 0 | 设为 1 后在启动时预热 TTS，模型子进程恢复后在空闲时再次预热 |
 | TTS_MAX_BODY_BYTES | 16384 | TTS 合成 JSON 请求体字节上限 |
 | TTS_STREAM_WRITE_SECONDS | 10 | 流式 TTS 单次向客户端写入的时限（秒） |
 | TTS_STREAM_FLOW_STEPS | 10 | 非收尾流式音频块的声学迭代步数，范围 6–10 |

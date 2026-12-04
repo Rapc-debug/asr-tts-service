@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import runpy
@@ -32,11 +33,22 @@ class BenchmarkTests(TestCase):
             for response, outcome in cases:
                 with self.subTest(outcome=outcome):
                     socket = AsyncMock()
-                    socket.recv.side_effect = [
+                    ended = asyncio.Event()
+                    async def send(frame):
+                        if json.loads(frame)["type"] == "end":
+                            ended.set()
+                    frames = iter([
                         '{"type":"ready","request_id":"test"}',
                         '{"type":"audio","format":"s16le","channels":1,"sample_rate":24000}',
                         bytes(480), '{"type":"done"}',
-                    ]
+                    ])
+                    async def recv():
+                        frame = next(frames)
+                        if frame == '{"type":"done"}':
+                            await ended.wait()
+                        return frame
+                    socket.send.side_effect = send
+                    socket.recv.side_effect = recv
                     connection = AsyncMock()
                     connection.__aenter__.return_value = socket
                     output = io.StringIO()

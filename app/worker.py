@@ -33,6 +33,13 @@ class TTSOnCooldown(WorkerUnavailable):
         self.retry_after = retry_after
 
 
+class TTSInitializationUnavailable(WorkerUnavailable):
+    def __init__(self, retry_at, *, attempted):
+        super().__init__("TTS initialization is unavailable")
+        self.retry_at = retry_at
+        self.attempted = attempted
+
+
 class WorkerTimeout(TimeoutError):
     pass
 
@@ -56,6 +63,7 @@ class WorkerHealth:
     diarization: bool = False
     tts: str = "cold"
     recovery_attempt: int = 0
+    initialization_retry_at: float = 0.0
 
 
 def _progress_sender(connection, send_lock):
@@ -100,7 +108,7 @@ def _tts_cancel_checker(connection, identifier, pending_text=None):
     return check
 
 
-def _text_fragments(first, pending, canceled, deadline, closed):
+def _text_fragments(first, pending, canceled, deadline, closed, consumed):
     from app.tts.diagnostics import SynthesisCanceled, SynthesisDeadlineExceeded, check_canceled
 
     yield first
@@ -113,6 +121,7 @@ def _text_fragments(first, pending, canceled, deadline, closed):
             continue
         fragment = pending.popleft()
         if fragment is None:
+            consumed.set()
             return
         yield fragment
     raise SynthesisCanceled
@@ -146,8 +155,9 @@ def serve_models(connection):
                     canceled = _tts_cancel_checker(connection, identifier, pending_text)
                     if pending_text is not None:
                         input_closed = Event()
+                        input_consumed = Event()
                         arguments["text"] = _text_fragments(arguments["text"], pending_text, canceled,
-                                                            arguments["deadline"], input_closed)
+                                                            arguments["deadline"], input_closed, input_consumed)
                         arguments["input_closed"] = input_closed
                     check_canceled(canceled)
                 if operation == "boot":
@@ -175,6 +185,9 @@ def serve_models(connection):
                                 chunk = (*chunk, perf_counter_ns())
                             with send_lock:
                                 connection.send(("chunk", chunk, tts_status()))
+                    if pending_text is not None and not input_consumed.is_set():
+                        check_canceled(canceled)
+                        raise ModelFailure("TTS stream ended before consuming all text")
                     result = None
                 elif operation == "warmup":
                     get_tts_service(warm_up=True, progress=progress)
@@ -186,8 +199,11 @@ def serve_models(connection):
                 reply = ("canceled", None, tts_status())
             except SynthesisDeadlineExceeded:
                 reply = ("deadline", None, tts_status())
-            except TTSUnavailable:
-                reply = ("unavailable", "TTSUnavailable", tts_status())
+            except TTSUnavailable as exc:
+                if exc.retry_at:
+                    reply = ("init_failed" if exc.attempted else "init_deferred", exc.retry_at, tts_status())
+                else:
+                    reply = ("unavailable", "TTSUnavailable", tts_status())
             except Exception as exc:
                 logger.error(
                     "request_id=%s operation=%s outcome=%s", identifier, operation, type(exc).__name__,
@@ -228,6 +244,9 @@ class InferenceWorker:
         self._lock = Lock()
         self._closing = Event()
         self._recovery = None
+        self._preload_retry_thread = None
+        self._retry_scheduled = False
+        self._preload_on_recovery = False
         self._reset_tts_timeouts()
 
     def _reset_tts_timeouts(self):
@@ -279,9 +298,10 @@ class InferenceWorker:
                 break
         raise WorkerNotReady("Model process did not become ready within the wait budget")
 
-    def start(self):
+    def start(self, *, preload_on_recovery=False):
         with self._lock:
             self._closing.clear()
+            self._preload_on_recovery = preload_on_recovery
             try:
                 self._start_locked()
             except Exception:
@@ -314,6 +334,7 @@ class InferenceWorker:
             if self._tts_cooldown_until is None:
                 self._tts_cooldown_until = monotonic() + self.tts_cooldown_seconds
             self._health = WorkerHealth(state="ready", tts=tts, **result)
+            self._retry_scheduled = False
         except Exception:
             self._stop_locked()
             raise
@@ -425,9 +446,10 @@ class InferenceWorker:
             stopped.set()
 
     def call(self, operation: str, *, deadline: float | None = None, reset_tts_timeouts: bool = True,
-             stop: Event | None = None, **arguments):
+             stop: Event | None = None, expected_process=None, **arguments):
         result, = self._execute(
             operation, arguments, deadline=deadline, reset_tts_timeouts=reset_tts_timeouts, stop=stop,
+            expected_process=expected_process,
         )
         return result
 
@@ -438,7 +460,8 @@ class InferenceWorker:
                              text_updates=text_updates)
 
     def _execute(self, operation: str, arguments: dict, *, stop: Event | None = None,
-                 deadline: float | None = None, reset_tts_timeouts: bool = True, text_updates: Queue | None = None):
+                 deadline: float | None = None, reset_tts_timeouts: bool = True, text_updates: Queue | None = None,
+                 expected_process=None):
         is_tts = operation in TTS_OPERATIONS
         retry_after = self.tts_retry_after() if is_tts else 0
         if retry_after:
@@ -446,11 +469,16 @@ class InferenceWorker:
         if self.health().state != "ready":
             raise WorkerNotReady("Model process is unavailable")
         with self._lock:
+            if expected_process is not None and self._process is not expected_process:
+                raise WorkerNotReady("Model process has been replaced")
             retry_after = self.tts_retry_after() if is_tts else 0
             if retry_after:
                 raise TTSOnCooldown(retry_after)
             if self._health.state != "ready" or self._closing.is_set():
                 raise WorkerNotReady("Model process is unavailable")
+            retry_at = self._health.initialization_retry_at
+            if is_tts and monotonic() < retry_at:
+                raise TTSInitializationUnavailable(retry_at, attempted=False)
             seconds = self.execution_seconds
             if deadline is not None:
                 seconds = min(seconds, deadline - monotonic())
@@ -468,11 +496,18 @@ class InferenceWorker:
                         if not self._closing.is_set():
                             if is_tts and isinstance(exc, WorkerTimeout):
                                 self._record_tts_timeout()
-                            self._schedule_recovery()
+                            self._schedule_recovery(after_warmup=operation == "warmup")
                         if discarded:
                             return
                         raise
-                    self._health = replace(self._health, tts=tts)
+                    if is_tts and tts == "ready" and self._health.tts == "loading":
+                        # The child may have loaded a repaired speaker configuration.
+                        from app.tts.service import invalidate_speaker_references
+                        invalidate_speaker_references()
+                    retry_at = self._health.initialization_retry_at if tts == "failed" else 0.0
+                    if status in ("init_failed", "init_deferred"):
+                        retry_at = result
+                    self._health = replace(self._health, tts=tts, initialization_retry_at=retry_at)
                     if status != "chunk":
                         break
                     if not discarded:
@@ -493,6 +528,15 @@ class InferenceWorker:
                 raise WorkerRequestCanceled("TTS stopped after the client disconnected")
             if status == "deadline":
                 raise WorkerRequestTimeout("TTS stopped before the execution deadline")
+            if status in ("init_failed", "init_deferred"):
+                if self._preload_on_recovery and not self._retry_scheduled:
+                    self._retry_scheduled = True
+                    self._preload_retry_thread = Thread(
+                        target=self._warm_when_idle, args=(self._process,), kwargs={"retry_failed": True},
+                        name="tts-preload-retry", daemon=True,
+                    )
+                    self._preload_retry_thread.start()
+                raise TTSInitializationUnavailable(result, attempted=status == "init_failed")
             if status == "unavailable":
                 raise WorkerUnavailable(str(result))
             if status == "error":
@@ -500,12 +544,13 @@ class InferenceWorker:
             if operation != "tts_stream":
                 yield result
 
-    def _schedule_recovery(self):
+    def _schedule_recovery(self, *, after_warmup=False):
         self._health = WorkerHealth(state="recovering", tts="recovering")
-        self._recovery = Thread(target=self._recover, name="model-recovery", daemon=True)
+        self._recovery = Thread(target=self._recover, args=(self._preload_on_recovery and not after_warmup,),
+                                name="model-recovery", daemon=True)
         self._recovery.start()
 
-    def _recover(self):
+    def _recover(self, preload):
         delay = min(self.recovery_backoff_seconds, 30)
         for attempt in range(1, self.recovery_attempts + 1):
             with self._lock:
@@ -521,7 +566,8 @@ class InferenceWorker:
                     )
                 else:
                     logger.info("Model process recovered on attempt %d", attempt)
-                    return
+                    recovered_process = self._process
+                    break
                 if attempt == self.recovery_attempts:
                     if self._tts_cooldown_until is None:
                         self._tts_cooldown_until = 0.0
@@ -530,6 +576,50 @@ class InferenceWorker:
             if self._closing.wait(delay):
                 return
             delay = min(delay * 2, 30)
+        if preload:
+            self._warm_when_idle(recovered_process)
+
+    def _warm_when_idle(self, recovered_process, *, retry_failed=False):
+        from fastapi import HTTPException
+        from app.inference import inference_slot
+
+        # A failed load can be retried twice per child. Waiting for an idle
+        # slot or for a foreground load to finish does not spend an attempt.
+        target_state = "failed" if retry_failed else "cold"
+        attempts = 2 if retry_failed else 1
+        delay = max(0, self._health.initialization_retry_at - monotonic()) if retry_failed else 0.25
+        while attempts and not self._closing.wait(delay):
+            delay = 0.25
+            if self._process is not recovered_process or self._health.state != "ready":
+                return
+            if self._health.tts == "loading":
+                continue
+            if self._health.tts != target_state:
+                return
+            remaining = self._health.initialization_retry_at - monotonic()
+            if remaining > 0:
+                delay = remaining
+                continue
+            if self.tts_retry_after():
+                continue
+            try:
+                with inference_slot(kind="tts", idle_only=True):
+                    if self._health.tts != target_state or self._process is not recovered_process:
+                        continue
+                    self.call("warmup", reset_tts_timeouts=False, expected_process=recovered_process)
+                return
+            except HTTPException:
+                continue  # No place in the foreground queue is consumed.
+            except TTSInitializationUnavailable as exc:
+                if exc.attempted:
+                    attempts -= 1
+                    logger.warning("TTS warmup initialization failed")
+                delay = max(0, exc.retry_at - monotonic())
+            except TTSOnCooldown as exc:
+                delay = exc.retry_after
+            except (WorkerUnavailable, WorkerTimeout, ModelFailure) as exc:
+                logger.warning("TTS warmup failed: %s", type(exc).__name__)
+                return
 
     def _stop_locked(self):
         process = self._process
@@ -557,6 +647,9 @@ class InferenceWorker:
         if self._recovery is not None:
             self._recovery.join()
             self._recovery = None
+        if self._preload_retry_thread is not None:
+            self._preload_retry_thread.join()
+            self._preload_retry_thread = None
 
 
 worker = InferenceWorker(

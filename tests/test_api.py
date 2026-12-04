@@ -75,7 +75,7 @@ class ASRTests(TestCase):
         try:
             with jobs.reserve():
                 pass
-            self.assertEqual(jobs._owned_directories, 0)
+            self.assertFalse(jobs._owned)
         finally:
             jobs.close()
 
@@ -150,19 +150,25 @@ class ASRTests(TestCase):
         metadata = b"JUNK" + (3).to_bytes(4, "little") + b"abc\0"
         padded = (canonical[:4] + (len(canonical) + len(metadata) - 8).to_bytes(4, "little")
                   + canonical[8:36] + metadata + canonical[36:])
+        def append_chunks(wav, chunks):
+            return wav[:4] + (len(wav) + len(chunks) - 8).to_bytes(4, "little") + wav[8:] + chunks
+
+        info = b"LIST\x12\0\0\0INFOINAM\x06\0\0\0hello\0"
         with TemporaryDirectory() as directory, patch.object(asr_routes, "_ffmpeg_pcm") as fallback:
             path = Path(directory) / "sample.wav"
             def decode(data):
                 path.write_bytes(data)
                 return asr_routes._decode(path, "wav", check_waiting=lambda: None)
 
-            for data in (canonical, padded):
+            for data in (canonical, padded, append_chunks(canonical, info), append_chunks(padded, metadata + info)):
                 samples = decode(data)
                 self.assertEqual(samples.dtype, np.float32)
                 np.testing.assert_array_equal(samples, pcm.astype(np.float32) / 32768)
             with patch.object(asr_routes, "MAX_AUDIO_SECONDS", 1):
                 self.assertEqual(decode(wav_bytes(bytes(32000))).size, 16000)
-                for data, status in ((canonical[:-2], 400), (wav_bytes(b""), 400), (wav_bytes(bytes(32002)), 413)):
+                for data, status in ((canonical[:-2], 400), (wav_bytes(b""), 400),
+                                     (append_chunks(wav_bytes(b""), metadata + info), 400),
+                                     (wav_bytes(bytes(32002)), 413)):
                     with self.assertRaises(HTTPException) as caught:
                         decode(data)
                     self.assertEqual(caught.exception.status_code, status)
@@ -175,13 +181,25 @@ class ASRTests(TestCase):
             path.write_bytes(pcm.tobytes())
             raw = asr_routes._decode(path, "s16le", check_waiting=lambda: None)
             np.testing.assert_array_equal(raw, pcm.astype(np.float32) / 32768)
+            for suffix in (b"x", b"LIST\x12\0\0\0INFO", metadata[:-1]):
+                with self.assertRaises(HTTPException) as truncated:
+                    decode(append_chunks(canonical, suffix))
+                self.assertEqual(truncated.exception.status_code, 400)
+            path.write_bytes(pcm.tobytes() + b"x")
+            with self.assertRaises(HTTPException) as truncated:
+                asr_routes._decode(path, "s16le", check_waiting=lambda: None)
+            self.assertEqual(truncated.exception.status_code, 400)
             fallback.assert_not_called()
             fallback.return_value = pcm.tobytes()
-            for data in (wav_bytes(pcm.tobytes(), rate=8000), canonical[:4] + b"\xff" * 4 + canonical[8:]):
+            for data in (wav_bytes(pcm.tobytes(), rate=8000), canonical[:4] + b"\xff" * 4 + canonical[8:],
+                         append_chunks(canonical, b"LIST\x04\0\0\0wavl"),
+                         append_chunks(canonical, b"data\x02\0\0\0ab")):
                 decode(data)
-            self.assertEqual(fallback.call_count, 2)
+            self.assertEqual(fallback.call_count, 4)
 
     def test_disconnect_stops_staging_upload_between_reads(self):
+        asr_routes.asr_jobs.start()
+        self.addCleanup(asr_routes.asr_jobs.close)
         stop = Event()
         stream = Mock()
         def read_chunk(size):
@@ -204,7 +222,7 @@ class ASRTests(TestCase):
                 stream.seek(0)
                 upload = UploadFile(stream, filename="sample.pcm")
                 with (patch.object(asr_routes, "_check_asr"), patch.object(asr_routes, "_recognize") as infer,
-                      patch.object(asr_routes, "TemporaryDirectory", side_effect=AssertionError("staged upload"))):
+                      patch.object(asr_routes.asr_jobs, "decoder_input", side_effect=AssertionError("staged upload"))):
                     asr_routes._recognize_upload(upload, None, stop=Event())
                     np.testing.assert_array_equal(infer.call_args.args[0], samples.astype(np.float32) / 32768)
                     self.assertEqual(stream._rolled, threshold == 1)
@@ -284,7 +302,7 @@ class ASRTests(TestCase):
               patch.object(asr_routes, "_run_job", return_value={"text": "完成"})):
             with (ThreadPoolExecutor(1) as executor, patch.object(asr_routes, "_save_upload", side_effect=fail_copy),
                   patch.object(asr_routes, "_preprocess_slot", wraps=asr_routes._preprocess_slot) as slot,
-                  patch.object(asr_routes, "TemporaryDirectory", wraps=TemporaryDirectory) as directory):
+                  patch.object(jobs.spool, "create", wraps=jobs.spool.create) as directory):
                 first = executor.submit(asr_routes._submit_job, Mock(), upload(), None, stop=Event())
                 try:
                     self.assertTrue(writing.wait(2))
@@ -300,7 +318,7 @@ class ASRTests(TestCase):
                     finish.set()
                 with self.assertRaises(OSError):
                     first.result(2)
-            self.assertFalse(paths[0].parent.exists())
+            self.assertFalse(paths[0].exists())
             self.assertEqual(asr_routes._submit_job(Mock(), upload(), None, stop=Event()).status_code, 202)
 
     def test_async_upload_disconnect_before_enqueue_discards_staged_audio(self):
@@ -337,7 +355,7 @@ class ASRTests(TestCase):
               patch.object(asr_routes, "_save_upload", stage), patch.object(jobs, "_enqueue") as enqueue):
             anyio.run(exchange)
             enqueue.assert_not_called()
-            self.assertFalse(paths[0].parent.exists())
+            self.assertFalse(paths[0].exists())
             with jobs.reserve():
                 pass
 
@@ -422,6 +440,8 @@ class ASRTests(TestCase):
             self.assertEqual(future.result(3).status_code, 200)
 
     def test_synchronous_asr_disconnect_releases_queue_without_dispatch(self):
+        asr_routes.asr_jobs.start()
+        self.addCleanup(asr_routes.asr_jobs.close)
         queue = InferenceQueue(max_waiters=1, wait_seconds=5)
         model = Mock()
         model.health.return_value = WorkerHealth(state="ready")
@@ -453,6 +473,8 @@ class ASRTests(TestCase):
                 anyio.run(exchange, asr_routes.recognize_by_path, {"audio_path": "sample.wav"})
 
     def test_disconnect_kills_and_reaps_the_decoder_before_releasing_its_slot(self):
+        asr_routes.asr_jobs.start()
+        self.addCleanup(asr_routes.asr_jobs.close)
         model = Mock()
         model.health.return_value = WorkerHealth(state="ready")
         decoding, killed = Event(), Event()
@@ -624,7 +646,7 @@ class ASRTests(TestCase):
                 queued = client.post("/api/v1/asr/jobs", files=files)
                 self.assertEqual(queued.status_code, 202)
                 url = queued.headers["location"]
-                directory = Path(jobs._jobs[queued.json()["job_id"]].directory.name)
+                directory = jobs._jobs[queued.json()["job_id"]].directory.path
                 self.assertTrue(directory.exists())
                 self.assertEqual(client.delete(url).json()["status"], "canceled")
                 self.assertEqual(client.delete(url).json()["status"], "canceled")
@@ -956,6 +978,27 @@ class TTSTests(TestCase):
             ):
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.headers["retry-after"], "40")
+        slot.assert_not_called()
+        model.call.assert_not_called()
+
+    def test_initialization_cooldown_reports_remaining_time_without_taking_slot(self):
+        model = Mock()
+        model.health.return_value = WorkerHealth(state="ready", tts="failed", initialization_retry_at=25.1)
+        model.tts_retry_after.return_value = 0
+        with (
+            patch("app.main.worker", model),
+            patch.object(tts_routes, "COSYVOICE_AVAILABLE", True),
+            patch.object(tts_routes, "worker", model),
+            patch.object(tts_routes, "monotonic", return_value=20),
+            patch.object(tts_routes, "inference_slot") as slot,
+            TestClient(app) as client,
+        ):
+            ready = client.get("/api/v1/tts/ready")
+            self.assertEqual(ready.json(), {"status": "failed"})
+            for response in (ready, client.post("/api/v1/tts/synthesize/stream", json={"text": "测试"})):
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["retry-after"], "6")
+            self.assertEqual(client.get("/health").status_code, 200)
         slot.assert_not_called()
         model.call.assert_not_called()
 

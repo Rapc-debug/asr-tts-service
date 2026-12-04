@@ -139,9 +139,11 @@ class InferenceQueue:
     @contextmanager
     def slot(self, *, kind: str | None = None, background: bool = False, short_asr: bool = False,
              streaming: bool = False, deadline: float | None = None, stop: Event | None = None,
-             resumable: bool = False, medium_asr: bool = False):
+             resumable: bool = False, medium_asr: bool = False, idle_only: bool = False):
         started = perf_counter()
         with self._ready:
+            if idle_only and (self._active or self._waiting):
+                raise self._busy()
             if stop is not None and stop.is_set():
                 raise self._busy()
             foreground_tts = not background and kind == "tts"
@@ -155,7 +157,7 @@ class InferenceQueue:
                 elif self.interactive_grace:
                     wait_seconds = max(wait_seconds, INTERACTIVE_FULL_TTS_WAIT_SECONDS)
             grace = min(self.interactive_grace, wait_seconds / 2)
-            hold = foreground_tts and grace > 0 and self.max_waiters > 1
+            hold = foreground_tts and not idle_only and grace > 0 and self.max_waiters > 1
             now = monotonic()
             # During the grace window, a short ASR can take the idle execution slot directly.
             use_idle_slot = (

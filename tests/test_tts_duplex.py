@@ -200,3 +200,16 @@ class DuplexTests(TestCase):
             ws.receive_bytes()
             self.assertEqual(ws.receive_json()["status"], 504)
             self.assertEqual(ws.receive()["type"], "websocket.close")
+
+    def test_model_finishing_before_end_rejects_partial_turn(self):
+        def partial_stream(*args, **kwargs):
+            yield 24000, b"ab"
+        with (patch.object(tts_routes, "_validate_request", return_value=("hello", "demo")),
+              patch.object(tts_routes, "_stream_pcm", partial_stream),
+              self.client.websocket_connect(self.url) as ws):
+            ws.receive_json()
+            ws.send_json({"type": "text", "text": "hello"})
+            ws.receive_json()
+            self.assertEqual(ws.receive_bytes(), b"ab")
+            self.assertEqual(ws.receive_json()["status"], 500)
+            self.assertEqual(ws.receive()["code"], 1011)

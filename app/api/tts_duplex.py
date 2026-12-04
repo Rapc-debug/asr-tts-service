@@ -53,14 +53,14 @@ async def synthesize_duplex(socket: WebSocket, speaker: str | None = None, trace
     initial = ""
     error = None
     peer_gone = False
+    ended = False
     origin = perf_counter_ns()
 
     async def read_input():
-        nonlocal initial, error, peer_gone
+        nonlocal initial, error, peer_gone, ended
         size = 0
         ready_chars = 0
         pending = ""
-        ended = False
         try:
             while True:
                 with anyio.fail_after(None if ended else INPUT_IDLE_SECONDS):
@@ -136,6 +136,8 @@ async def synthesize_duplex(socket: WebSocket, speaker: str | None = None, trace
                         index += 1
                 if buffer.error is not None:
                     raise buffer.error
+                if not ended or index == 0:
+                    raise HTTPException(500, "语音合成未完整结束")
             except HTTPException as exc:
                 if error is None:
                     error = exc

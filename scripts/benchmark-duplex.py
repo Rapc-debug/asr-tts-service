@@ -53,8 +53,10 @@ async def replay(url, text, *, fragment_chars=2, interval=0.12, pause=0, wav_pat
             raise RuntimeError(ready)
         start = perf_counter()
         first_sent = asyncio.Event()
+        end_started = False
 
         async def feed():
+            nonlocal end_started
             pieces = [text[i:i + fragment_chars] for i in range(0, len(text), fragment_chars)]
             pause_at = 1 if pause_after_first else len(pieces) // 2
             for index, piece in enumerate(pieces):
@@ -63,6 +65,7 @@ async def replay(url, text, *, fragment_chars=2, interval=0.12, pause=0, wav_pat
                 await ws.send(json.dumps({"type": "text", "text": piece}, ensure_ascii=False))
                 if index == 0:
                     first_sent.set()
+            end_started = True
             await ws.send('{"type":"end"}')
             return round((perf_counter() - start) * 1000, 1)
 
@@ -85,6 +88,8 @@ async def replay(url, text, *, fragment_chars=2, interval=0.12, pause=0, wav_pat
                         chunks[-1].update(generated_ms=event["generated_ms"], sent_ms=event["sent_ms"],
                                           model_to_send_ms=round(event["sent_ms"] - event["generated_ms"], 2))
                     elif event.get("type") == "done":
+                        if not end_started or not chunks:
+                            raise ValueError("Incomplete duplex turn")
                         if trace_chunks and not all("generated_ms" in chunk for chunk in chunks):
                             raise ValueError("Missing chunk timing")
                         return round((perf_counter() - start) * 1000, 1)

@@ -7,7 +7,6 @@ import subprocess
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
 from time import monotonic, perf_counter
 from typing import Annotated, Callable, Literal
@@ -188,8 +187,7 @@ def _decode(source: Path | UploadFile, audio_format: str, *, check_waiting: Call
             if isinstance(source, Path):
                 decoded = _ffmpeg_pcm(source, audio_format, check, deadline)
             else:
-                with TemporaryDirectory(prefix="asr_") as directory:
-                    path = Path(directory) / "audio"
+                with asr_jobs.decoder_input(check) as path:
                     source.file.seek(0)
                     _save_upload(source, path, check_waiting=check)
                     check()
@@ -290,19 +288,14 @@ async def submit_job(request: Request, file: UploadFile = File(...), speaker_cou
 
 
 def _submit_job(request: Request, file: UploadFile, speaker_count: int | None, *, stop: Event):
-    suffix, audio_format = _validate_upload(file)
+    _, audio_format = _validate_upload(file)
     _check_asr(speaker_count)
     check_waiting = partial(check_client, stop)
-    with asr_jobs.reserve() as enqueue, _preprocess_slot(check_waiting=check_waiting):
-        directory = TemporaryDirectory(prefix="asr_job_")
-        try:
-            path = Path(directory.name) / f"audio{suffix}"
-            _save_upload(file, path, check_waiting=check_waiting)
-            check_waiting()
-            identifier = enqueue(directory, partial(_run_job, path, audio_format, speaker_count))
-        except BaseException:
-            directory.cleanup()
-            raise
+    with asr_jobs.reserve() as slot, _preprocess_slot(check_waiting=check_waiting):
+        recording = slot.stage(check_waiting)
+        _save_upload(file, recording.path, check_waiting=check_waiting)
+        check_waiting()
+        identifier = slot.enqueue(recording, partial(_run_job, recording.path, audio_format, speaker_count))
     return JSONResponse(
         {"job_id": identifier, "status": "queued"}, status_code=202,
         headers={"Location": str(request.url_for("job_status", job_id=identifier)), "Retry-After": "1"},

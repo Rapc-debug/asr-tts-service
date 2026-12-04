@@ -1,4 +1,7 @@
+import json
 import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest import TestCase
@@ -11,6 +14,49 @@ from app.tts.text import spoken_fragments, spoken_text
 
 
 class TTSRuntimeTests(TestCase):
+    def test_empty_speaker_config_can_be_repaired_after_startup(self):
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "speakers.json"
+            wav = Path(directory) / "prompt.wav"
+            wav.touch()
+            with patch.dict("os.environ", TTS_SPEAKERS_FILE=str(config)):
+                tts.invalidate_speaker_references()
+                self.addCleanup(tts.invalidate_speaker_references)
+                config.write_text("{}", encoding="utf8")
+                self.assertEqual(tts.speaker_references(), {})
+                config.write_text(json.dumps({"speaker": {"wav": wav.name, "text": "prompt"}}), encoding="utf8")
+                self.assertEqual(tts.speaker_references()["speaker"].wav, wav)
+
+    def test_custom_tts_config_keeps_upstream_loader(self):
+        if not tts.COSYVOICE_AVAILABLE:
+            self.skipTest("requires the CosyVoice runtime")
+        from app.tts import loader
+        with TemporaryDirectory() as directory, patch.object(loader, "CosyVoice2") as native:
+            path = Path(directory)
+            (path / "cosyvoice2.yaml").write_text("custom: true", encoding="utf8")
+            self.assertIs(loader.load_model(path), native.return_value)
+            native.assert_called_once_with(str(path), fp16=loader.torch.cuda.is_available())
+
+    def test_config_only_encoder_keeps_shared_weights_and_rotary_buffer(self):
+        if not tts.COSYVOICE_AVAILABLE:
+            self.skipTest("requires the CosyVoice runtime")
+        import torch
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from app.tts.loader import CheckpointEncoder
+
+        config = Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                             num_attention_heads=2, num_key_value_heads=1, tie_word_embeddings=True)
+        with TemporaryDirectory() as directory, TemporaryDirectory() as config_only:
+            Qwen2ForCausalLM(config).save_pretrained(directory)
+            reference = Qwen2ForCausalLM.from_pretrained(directory)
+            config.save_pretrained(config_only)
+            restored = CheckpointEncoder(config_only).model.eval()
+            restored.load_state_dict(reference.state_dict(), strict=True)
+        self.assertIs(restored.get_input_embeddings().weight, restored.get_output_embeddings().weight)
+        ids = torch.tensor([[1, 2, 3]])
+        with torch.inference_mode():
+            torch.testing.assert_close(reference(ids).logits, restored(ids).logits, rtol=0, atol=0)
+
     def test_resident_cuda_projections_match_autocast_for_prompt_and_cached_tokens(self):
         import torch
         if not torch.cuda.is_available() or not tts.COSYVOICE_AVAILABLE:
@@ -380,7 +426,7 @@ class TTSRuntimeTests(TestCase):
                 waiting.set()
                 return False
             try:
-                list(_text_fragments("您好", deque(), poll, monotonic() + 2, closed))
+                list(_text_fragments("您好", deque(), poll, monotonic() + 2, closed, Event()))
             except SynthesisCanceled:
                 interrupted.set()
                 raise
@@ -505,11 +551,15 @@ class TTSRuntimeTests(TestCase):
             patch.object(tts, "TTSService", side_effect=RuntimeError("load failed")) as build,
             patch.object(tts, "monotonic", return_value=10),
         ):
-            with self.assertRaises(tts.TTSUnavailable):
+            with self.assertRaises(tts.TTSUnavailable) as failed:
                 tts.get_tts_service()
             self.assertEqual(tts.tts_status(), "failed")
-            with self.assertRaises(tts.TTSUnavailable):
+            with self.assertRaises(tts.TTSUnavailable) as deferred:
                 tts.get_tts_service()
+            self.assertTrue(failed.exception.attempted)
+            self.assertFalse(deferred.exception.attempted)
+            self.assertEqual(failed.exception.retry_at, 10 + tts.INITIALIZATION_RETRY_SECONDS)
+            self.assertEqual(deferred.exception.retry_at, failed.exception.retry_at)
             build.assert_called_once()
 
     def test_cosyvoice_logs_keep_metrics_and_drop_input_text(self):
